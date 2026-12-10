@@ -411,3 +411,53 @@ fn adding_a_folder_that_already_links_to_its_stored_copy_records_it() -> Result<
     env.assert_file_tracked(".s");
     Ok(())
 }
+
+#[test]
+fn add_and_move_refuse_a_folder_and_a_file_inside_it_in_different_layers() -> Result<()> {
+    let (env, config) = env()?;
+    seed(&env, "macbook-pro", ".n/inner.txt", "child")?;
+    env.create_home_file(".n/other.txt", "x")?;
+
+    // A folder in common over a file another layer tracks: refused.
+    let result =
+        SyncService::add_file_to_layer(&config, &env.home_path(".n"), ".n", "common", false)?;
+    assert!(
+        matches!(&result, AddFileResult::ValidationFailed(m) if m.contains("overlaps")),
+        "{result:?}"
+    );
+    assert_eq!(listed_in(&env, ".n")?.len(), 0);
+
+    // Moving a file under a folder another layer tracks: refused.
+    seed(&env, "linux", ".m", "folder-as-file")?;
+    fs::create_dir_all(env.repo_path.join("macos/.m"))?;
+    seed(&env, "macos", ".m/x.txt", "x")?;
+    assert!(SyncService::move_file(&config, ".m/x.txt", "macos", "common", &[]).is_err());
+    assert_eq!(listed_in(&env, ".m/x.txt")?, ["macos"]);
+    Ok(())
+}
+
+#[test]
+fn sync_reconcile_tracks_a_correct_link_made_by_hand() -> Result<()> {
+    let (env, _config) = env()?;
+    seed(&env, "common", ".h/SKILL.md", "x")?;
+    let mut manifest = env.load_manifest()?;
+    manifest
+        .layer_files_mut("common")?
+        .retain(|f| f != ".h/SKILL.md");
+    manifest.layer_files_mut("common")?.push(".h".to_string());
+    manifest.save(&env.repo_path)?;
+    std::os::unix::fs::symlink(env.common_path().join(".h"), env.home_path(".h"))?;
+    env.assert_file_not_tracked(".h");
+
+    // What `dotstate sync` runs after a pull.
+    dotstate::services::ProfileService::ensure_profile_symlinks(
+        &env.repo_path,
+        "macbook-pro",
+        false,
+    )?;
+    dotstate::services::ProfileService::ensure_common_symlinks(&env.repo_path, false)?;
+
+    env.assert_file_tracked(".h");
+    env.assert_symlink_points_to(".h", &env.common_path().join(".h"));
+    Ok(())
+}

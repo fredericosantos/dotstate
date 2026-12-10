@@ -1209,23 +1209,14 @@ impl Doctor {
         let start = Instant::now();
 
         if let Ok(manifest) = ProfileManifest::load(&self.config.repo_path) {
-            let mut expected = HashSet::new();
-
-            // Add active profile files
-            if let Some(profile) = manifest
-                .profiles
-                .iter()
-                .find(|p| p.name == self.config.active_profile)
-            {
-                for file in &profile.synced_files {
-                    expected.insert(file.clone());
-                }
-            }
-
-            // Add common files
-            for file in &manifest.common.synced_files {
-                expected.insert(file.clone());
-            }
+            // Everything the active profile links: its own files, its
+            // ancestors' files and common files, after overrides.
+            let Ok(resolved) = manifest.resolve_files(&self.config.active_profile) else {
+                // Unknown profile or broken inheritance: the profile checks
+                // report that; there is no expected set to compare against.
+                return Ok(());
+            };
+            let expected: HashSet<String> = resolved.into_iter().map(|f| f.relative_path).collect();
 
             let tracked_sources: Vec<&std::path::Path> = symlink_mgr
                 .tracking

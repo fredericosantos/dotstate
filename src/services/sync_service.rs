@@ -151,6 +151,20 @@ impl SyncService {
             .cloned()
             .collect();
 
+        let nested: Vec<String> = manifest
+            .nested_entries(relative_path)
+            .into_iter()
+            .filter(|(l, f)| !(l == layer && absorbed.contains(f)))
+            .map(|(l, f)| format!("{f} (in {l})"))
+            .collect();
+        if !nested.is_empty() {
+            return Ok(AddFileResult::ValidationFailed(format!(
+                "Cannot add {relative_path} to '{layer}': it overlaps {}. A file inside a \
+                 linked folder cannot have its own link. Remove one of them first",
+                nested.join(", ")
+            )));
+        }
+
         // VALIDATE BEFORE ANY OPERATIONS - prevent data loss
         let validation =
             sync_validation::validate_before_sync(relative_path, full_path, &others, repo_path);
@@ -335,6 +349,19 @@ impl SyncService {
         if manifest.layer_files(to)?.iter().any(|f| f == relative_path) {
             anyhow::bail!(
                 "'{relative_path}' is already tracked in '{to}'. Remove one of the two copies first"
+            );
+        }
+
+        let nested = manifest.nested_entries(relative_path);
+        if !nested.is_empty() {
+            let list: Vec<String> = nested
+                .iter()
+                .map(|(l, f)| format!("{f} (in {l})"))
+                .collect();
+            anyhow::bail!(
+                "Cannot move {relative_path}: it overlaps {}. A file inside a linked folder \
+                 cannot have its own link. Remove one of them first",
+                list.join(", ")
             );
         }
 

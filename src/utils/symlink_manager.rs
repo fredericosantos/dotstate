@@ -1092,11 +1092,17 @@ impl SymlinkManager {
     /// Record `op` as the single tracking entry for its target.
     ///
     /// A target has one link on disk, so it has one entry: any older entry
-    /// (e.g. a stale `common` source shadowed by a profile layer) is replaced.
+    /// (e.g. a stale `common` source shadowed by a profile layer) is replaced,
+    /// and entries for paths inside a linked folder are dropped.
     /// The oldest backup is kept, since it holds the user's original file.
     fn track(&mut self, op: &SymlinkOperation) {
         let mut oldest_backup = None;
         self.tracking.symlinks.retain(|s| {
+            // A linked folder covers the paths inside it: their own entries
+            // (e.g. a file tracked before its folder was) are no longer links.
+            if s.target.starts_with(&op.target) && s.target != op.target {
+                return false;
+            }
             if s.target != op.target {
                 return true;
             }
@@ -1112,6 +1118,22 @@ impl SymlinkManager {
             created_at: op.timestamp,
             backup,
         });
+    }
+
+    /// Track an existing, correct link that has no entry. Returns whether an
+    /// entry was added (folder entries also drop entries inside them).
+    fn adopt(&mut self, source: &Path, target: &Path) -> bool {
+        if self.tracking.symlinks.iter().any(|s| s.target == target) {
+            return false;
+        }
+        self.track(&SymlinkOperation {
+            source: source.to_path_buf(),
+            target: target.to_path_buf(),
+            backup: None,
+            status: OperationStatus::Skipped("Adopted existing link".to_string()),
+            timestamp: Utc::now(),
+        });
+        true
     }
 
     /// Get all tracked symlinks
@@ -1328,6 +1350,7 @@ impl SymlinkManager {
         let home_dir = crate::utils::get_home_dir();
         let mut created_count = 0;
         let mut skipped_count = 0;
+        let mut adopted = false;
         let mut errors = Vec::new();
 
         // Create backup session if backups are enabled
@@ -1374,6 +1397,8 @@ impl SymlinkManager {
                                 "Symlink already exists and is correct, skipping: {:?}",
                                 target
                             );
+                            // A correct link made by hand is ours from now on.
+                            adopted |= self.adopt(&source, &target);
                             skipped_count += 1;
                             continue;
                         }
@@ -1420,7 +1445,7 @@ impl SymlinkManager {
             }
         }
 
-        if created_count > 0 {
+        if created_count > 0 || adopted {
             self.save_tracking()?;
         }
 
@@ -1634,6 +1659,7 @@ impl SymlinkManager {
 
         let mut created_count = 0;
         let mut skipped_count = 0;
+        let mut adopted = false;
         let mut errors = Vec::new();
 
         // Create backup session if backups are enabled
@@ -1678,6 +1704,8 @@ impl SymlinkManager {
                                     "Common symlink already exists and is correct, skipping: {:?}",
                                     target
                                 );
+                                // A correct link made by hand is ours from now on.
+                                adopted |= self.adopt(&source, &target);
                                 skipped_count += 1;
                                 continue;
                             }
@@ -1705,7 +1733,7 @@ impl SymlinkManager {
             }
         }
 
-        if created_count > 0 {
+        if created_count > 0 || adopted {
             self.save_tracking()?;
         }
 
@@ -1889,6 +1917,41 @@ mod tests {
         assert!(!stored.symlink_metadata().unwrap().is_symlink());
         assert_eq!(fs::read(&stored).unwrap(), b"content");
         assert!(manager.tracking.symlinks.is_empty());
+    }
+
+    #[test]
+    fn test_linking_a_folder_drops_entries_for_files_inside_it() {
+        let (temp_dir, mut manager) = setup_test_env();
+        let home = temp_dir.path().join("home");
+        let stored = temp_dir.path().join("dotstate/common/.s");
+        fs::create_dir_all(&stored).unwrap();
+        fs::write(stored.join("SKILL.md"), b"x").unwrap();
+        // Before: the file was tracked as its own link inside a real folder.
+        fs::create_dir_all(home.join(".s")).unwrap();
+        std::os::unix::fs::symlink(stored.join("SKILL.md"), home.join(".s/SKILL.md")).unwrap();
+        manager.tracking.symlinks.push(TrackedSymlink {
+            target: home.join(".s/SKILL.md"),
+            source: stored.join("SKILL.md"),
+            created_at: Utc::now(),
+            backup: None,
+        });
+
+        let resolved = vec![crate::utils::profile_manifest::ResolvedFile {
+            relative_path: ".s".to_string(),
+            source_profile: "common".to_string(),
+        }];
+        manager
+            .activate_resolved_with_home("p", &resolved, &home)
+            .unwrap();
+
+        let targets: Vec<_> = manager
+            .tracking
+            .symlinks
+            .iter()
+            .map(|s| &s.target)
+            .collect();
+        assert_eq!(targets, [&home.join(".s")]);
+        assert_eq!(fs::read(stored.join("SKILL.md")).unwrap(), b"x");
     }
 
     fn resolved(path: &str) -> Vec<crate::utils::profile_manifest::ResolvedFile> {
