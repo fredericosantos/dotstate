@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Files**: `add` no longer deletes a file that is inside a home folder linking into the dotfiles repo (that file is already the stored copy). It refuses and says to track the folder. `add` of a folder that already links to its stored copy now records it without copying.
 - **Files**: Adding a folder now replaces the entries of files inside it that the same layer tracks, instead of refusing. Their links become real files first, so nothing is lost when the folder is stored.
-- **Files**: A folder and a file inside it can no longer be tracked in different layers (`add` and `move` refuse). A file inside a linked folder cannot have its own link.
+- **Files**: A folder and a file inside it can no longer be tracked in different layers (`add` and `move` refuse). The error names each file, the layer that tracks it and the folder, and gives the `dotstate remove` command that clears it.
 - **Symlinks**: Linking a folder drops the tracking entries of files inside it, so a manifest change from file to folder that arrives by `sync` leaves no stale entry. `sync` also tracks a correct link that was made by hand, instead of reporting it as not tracked.
 - **Doctor**: The "expected files" check now covers inherited files too, not only the active profile's own and common files.
 - **Doctor**: Files that cannot be linked because a home folder links into the dotfiles repo get their own error naming that folder and the fix, instead of "expected files not tracked" with a "Re-activate profile" fix that cannot work.

@@ -61,6 +61,44 @@ pub struct SiblingCopy {
     pub same_content: bool,
 }
 
+fn layer_label(layer: &str) -> String {
+    if layer == "common" {
+        "common".to_string()
+    } else {
+        format!("profile '{layer}'")
+    }
+}
+
+/// Explain why a folder and a file inside it cannot be tracked in different
+/// layers, one line per conflicting entry with the command that clears it.
+fn overlap_message(action: &str, relative_path: &str, nested: &[(String, String)]) -> String {
+    let mut lines = vec![format!("Cannot {action}:")];
+    for (layer, entry) in nested {
+        let flag = if layer == "common" {
+            "--common".to_string()
+        } else {
+            format!("--profile {layer}")
+        };
+        if std::path::Path::new(entry).starts_with(relative_path) {
+            lines.push(format!(
+                "  - {entry} is tracked in {}, inside the folder {relative_path} you want to track.\n    \
+                 A tracked folder covers everything inside it, so that file could no longer differ \
+                 per device. To track the folder, remove the file first: \
+                 dotstate remove {entry} {flag}",
+                layer_label(layer)
+            ));
+        } else {
+            lines.push(format!(
+                "  - {relative_path} is inside the folder {entry}, which is tracked in {}.\n    \
+                 Change the file in that folder's copy, or stop tracking the folder first: \
+                 dotstate remove {entry} {flag}",
+                layer_label(layer)
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
 /// Copy a stored file or directory to `target`.
 fn copy_content(content: &Path, target: &Path) -> Result<()> {
     if content.is_dir() {
@@ -151,17 +189,16 @@ impl SyncService {
             .cloned()
             .collect();
 
-        let nested: Vec<String> = manifest
+        let nested: Vec<(String, String)> = manifest
             .nested_entries(relative_path)
             .into_iter()
             .filter(|(l, f)| !(l == layer && absorbed.contains(f)))
-            .map(|(l, f)| format!("{f} (in {l})"))
             .collect();
         if !nested.is_empty() {
-            return Ok(AddFileResult::ValidationFailed(format!(
-                "Cannot add {relative_path} to '{layer}': it overlaps {}. A file inside a \
-                 linked folder cannot have its own link. Remove one of them first",
-                nested.join(", ")
+            return Ok(AddFileResult::ValidationFailed(overlap_message(
+                &format!("add {relative_path} to {}", layer_label(layer)),
+                relative_path,
+                &nested,
             )));
         }
 
@@ -354,15 +391,11 @@ impl SyncService {
 
         let nested = manifest.nested_entries(relative_path);
         if !nested.is_empty() {
-            let list: Vec<String> = nested
-                .iter()
-                .map(|(l, f)| format!("{f} (in {l})"))
-                .collect();
-            anyhow::bail!(
-                "Cannot move {relative_path}: it overlaps {}. A file inside a linked folder \
-                 cannot have its own link. Remove one of them first",
-                list.join(", ")
-            );
+            anyhow::bail!(overlap_message(
+                &format!("move {relative_path} to {}", layer_label(to)),
+                relative_path,
+                &nested,
+            ));
         }
 
         info!("Moving {} from '{}' to '{}'", relative_path, from, to);

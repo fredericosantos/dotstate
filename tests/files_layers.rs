@@ -421,9 +421,16 @@ fn add_and_move_refuse_a_folder_and_a_file_inside_it_in_different_layers() -> Re
     // A folder in common over a file another layer tracks: refused.
     let result =
         SyncService::add_file_to_layer(&config, &env.home_path(".n"), ".n", "common", false)?;
+    let AddFileResult::ValidationFailed(msg) = &result else {
+        panic!("expected a refusal, got {result:?}");
+    };
     assert!(
-        matches!(&result, AddFileResult::ValidationFailed(m) if m.contains("overlaps")),
-        "{result:?}"
+        msg.contains(".n/inner.txt is tracked in profile 'macbook-pro', inside the folder .n you want to track"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("dotstate remove .n/inner.txt --profile macbook-pro"),
+        "{msg}"
     );
     assert_eq!(listed_in(&env, ".n")?.len(), 0);
 
@@ -431,7 +438,12 @@ fn add_and_move_refuse_a_folder_and_a_file_inside_it_in_different_layers() -> Re
     seed(&env, "linux", ".m", "folder-as-file")?;
     fs::create_dir_all(env.repo_path.join("macos/.m"))?;
     seed(&env, "macos", ".m/x.txt", "x")?;
-    assert!(SyncService::move_file(&config, ".m/x.txt", "macos", "common", &[]).is_err());
+    let err = SyncService::move_file(&config, ".m/x.txt", "macos", "common", &[]).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(".m/x.txt is inside the folder .m, which is tracked in profile 'linux'"),
+        "{err}"
+    );
     assert_eq!(listed_in(&env, ".m/x.txt")?, ["macos"]);
     Ok(())
 }
