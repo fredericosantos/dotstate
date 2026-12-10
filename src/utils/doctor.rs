@@ -1227,16 +1227,43 @@ impl Doctor {
                 expected.insert(file.clone());
             }
 
-            let mut untracked = Vec::new();
-            for exp in expected {
-                let is_tracked = symlink_mgr
-                    .tracking
-                    .symlinks
+            let tracked_sources: Vec<&std::path::Path> = symlink_mgr
+                .tracking
+                .symlinks
+                .iter()
+                .map(|s| s.source.as_path())
+                .collect();
+            let (untracked, in_linked_folder) = split_untracked(
+                expected,
+                &tracked_sources,
+                &crate::utils::get_home_dir(),
+                &self.config.repo_path,
+            );
+
+            if !in_linked_folder.is_empty() {
+                let mut details: Vec<String> = in_linked_folder
                     .iter()
-                    .any(|s| s.source.ends_with(&exp));
-                if !is_tracked {
-                    untracked.push(exp);
-                }
+                    .map(|(file, link)| {
+                        format!("{file}: {} links into the dotfiles repo", link.display())
+                    })
+                    .collect();
+                details.push(
+                    "Fix: track the folder instead of the file, or delete the folder link \
+                     (rm <folder>; this removes only the link) and run 'dotstate activate'"
+                        .to_string(),
+                );
+                self.add_result(
+                    "Symlinks",
+                    "linked-folder",
+                    &format!(
+                        "{} tracked files are inside a home folder that links into the dotfiles repo",
+                        in_linked_folder.len()
+                    ),
+                    ValidationStatus::Error,
+                    None,
+                    Some(details),
+                    start,
+                );
             }
 
             if untracked.is_empty() {
@@ -1809,6 +1836,31 @@ fn classify_symlink(tracked: &crate::utils::symlink_manager::TrackedSymlink) -> 
     SymlinkHealth::Ok
 }
 
+/// Expected files with no tracked link, split into those re-activation can
+/// fix and those inside a home folder that links into the repo (with that
+/// link), which it cannot.
+fn split_untracked(
+    expected: impl IntoIterator<Item = String>,
+    tracked_sources: &[&std::path::Path],
+    home: &std::path::Path,
+    repo_path: &std::path::Path,
+) -> (Vec<String>, Vec<(String, std::path::PathBuf)>) {
+    let mut untracked = Vec::new();
+    let mut in_linked_folder = Vec::new();
+    for exp in expected {
+        if tracked_sources.iter().any(|s| s.ends_with(&exp)) {
+            continue;
+        }
+        match crate::utils::linked_into_repo(&home.join(&exp), repo_path) {
+            Some(link) => in_linked_folder.push((exp, link)),
+            None => untracked.push(exp),
+        }
+    }
+    untracked.sort();
+    in_linked_folder.sort();
+    (untracked, in_linked_folder)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1878,6 +1930,37 @@ mod tests {
         assert_eq!(
             classify_symlink(&tracked(&regular, &source)),
             SymlinkHealth::NotASymlink
+        );
+    }
+
+    #[test]
+    fn untracked_file_in_a_folder_linked_into_the_repo_is_reported_with_the_link() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("common/.agents/skill")).unwrap();
+        fs::write(repo.join("common/.agents/skill/SKILL.md"), "x").unwrap();
+        fs::create_dir_all(home.join(".agents")).unwrap();
+        symlink(
+            repo.join("common/.agents/skill"),
+            home.join(".agents/skill"),
+        )
+        .unwrap();
+
+        let (untracked, linked) = split_untracked(
+            [".agents/skill/SKILL.md".to_string(), ".zshrc".to_string()],
+            &[],
+            &home,
+            &repo,
+        );
+
+        assert_eq!(untracked, [".zshrc"]);
+        assert_eq!(
+            linked,
+            [(
+                ".agents/skill/SKILL.md".to_string(),
+                home.join(".agents/skill")
+            )]
         );
     }
 }

@@ -128,6 +128,14 @@ impl FileManager {
     pub fn copy_to_repo(&self, source: &Path, dest: &Path) -> Result<()> {
         info!("Starting copy operation: {:?} -> {:?}", source, dest);
 
+        // The destination is removed before copying: if it is the source (reached
+        // through a link), that would delete the only copy.
+        if let (Ok(src), Ok(dst)) = (fs::canonicalize(source), fs::canonicalize(dest)) {
+            if src == dst {
+                anyhow::bail!("{source:?} and {dest:?} are the same file; nothing was copied");
+            }
+        }
+
         // Remove destination if it exists (to avoid conflicts)
         if dest.exists() {
             if dest.is_dir() {

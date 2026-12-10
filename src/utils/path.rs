@@ -62,6 +62,34 @@ pub fn is_safe_to_add(path: &Path, repo_path: &Path) -> (bool, Option<String>) {
     (true, None)
 }
 
+/// The folder link that puts `target` inside the dotfiles repo, if any.
+///
+/// When a home folder is itself a symlink into the repo (for example
+/// `~/.agents/skills/x -> <repo>/common/.agents/skills/x`), every path below it
+/// is a stored file. Linking, copying or restoring such a path would act on
+/// the stored copy itself. Returns the outermost symlinked ancestor that
+/// resolves into the repo, or the nearest existing ancestor if the path is in
+/// the repo without a link; `None` when the path is outside the repo.
+#[must_use]
+pub fn linked_into_repo(target: &Path, repo_path: &Path) -> Option<PathBuf> {
+    let repo_real = std::fs::canonicalize(repo_path).ok()?;
+    let existing = target.parent()?.ancestors().find(|a| a.exists())?;
+    if !std::fs::canonicalize(existing)
+        .ok()?
+        .starts_with(&repo_real)
+    {
+        return None;
+    }
+    existing
+        .ancestors()
+        .filter(|a| a.symlink_metadata().is_ok_and(|m| m.is_symlink()))
+        .filter(|a| std::fs::canonicalize(a).is_ok_and(|r| r.starts_with(&repo_real)))
+        .last()
+        .unwrap_or(existing)
+        .to_path_buf()
+        .into()
+}
+
 /// Get the config directory path (always ~/.config/dotstate, regardless of OS)
 ///
 /// In tests, set `DOTSTATE_TEST_CONFIG_DIR` env var to override.

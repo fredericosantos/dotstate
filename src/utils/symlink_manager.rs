@@ -678,25 +678,21 @@ impl SymlinkManager {
         // A parent directory that links into the repo makes the target a stored
         // file itself: replacing it would delete the stored copy and leave a
         // link pointing at itself.
-        if let (Some(parent), Ok(repo_real)) = (target.parent(), fs::canonicalize(&self.repo_path))
-        {
-            if fs::canonicalize(parent).is_ok_and(|p| p.starts_with(&repo_real)) {
-                warn!(
-                    "Refusing to link {:?}: its parent directory links into the repo",
-                    target
-                );
-                return Ok(SymlinkOperation {
-                    source: source.to_path_buf(),
-                    target: target.to_path_buf(),
-                    backup: None,
-                    status: OperationStatus::Failed(format!(
-                        "{} is inside a directory that links into the dotfiles repo; \
-                         track the directory instead of the file",
-                        parent.display()
-                    )),
-                    timestamp,
-                });
-            }
+        if let Some(link) = crate::utils::linked_into_repo(target, &self.repo_path) {
+            warn!(
+                "Refusing to link {:?}: {:?} links into the repo",
+                target, link
+            );
+            return Ok(SymlinkOperation {
+                source: source.to_path_buf(),
+                target: target.to_path_buf(),
+                backup: None,
+                status: OperationStatus::Failed(format!(
+                    "{} links into the dotfiles repo; track the folder instead of the file",
+                    link.display()
+                )),
+                timestamp,
+            });
         }
 
         let mut backup_path = None;
@@ -1267,7 +1263,11 @@ impl SymlinkManager {
         let operation = self.create_symlink(&source, &target, relative_path)?;
 
         // Update tracking if successful
-        if matches!(operation.status, OperationStatus::Success) {
+        // Skipped = the link already points here (e.g. made by hand): still ours.
+        if matches!(
+            operation.status,
+            OperationStatus::Success | OperationStatus::Skipped(_)
+        ) {
             self.track(&operation);
 
             // Update active profile if not set

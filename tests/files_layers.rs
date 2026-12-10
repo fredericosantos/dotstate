@@ -343,3 +343,71 @@ fn move_out_of_chain_refuses_when_home_folder_links_into_repo() -> Result<()> {
     assert_eq!(listed_in(&env, &path)?, ["macbook-pro"]);
     Ok(())
 }
+
+#[test]
+fn add_refuses_a_file_inside_a_home_folder_linked_into_the_repo() -> Result<()> {
+    let (env, config) = env()?;
+    let stored_dir = env.common_path().join(".skill");
+    fs::create_dir_all(&stored_dir)?;
+    fs::write(stored_dir.join("SKILL.md"), "keep me")?;
+    std::os::unix::fs::symlink(&stored_dir, env.home_path(".skill"))?;
+
+    for layer in ["common", "macbook-pro"] {
+        let result = SyncService::add_file_to_layer(
+            &config,
+            &env.home_path(".skill/SKILL.md"),
+            ".skill/SKILL.md",
+            layer,
+            false,
+        )?;
+        match result {
+            AddFileResult::ValidationFailed(msg) => {
+                assert!(msg.contains("links into the dotfiles repo"), "{msg}");
+            }
+            other => panic!("{layer}: expected a refusal, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(stored_dir.join("SKILL.md"))?, "keep me");
+        assert_eq!(listed_in(&env, ".skill/SKILL.md")?.len(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn adding_a_folder_replaces_the_entries_of_files_inside_it() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".fa/a.txt", "A")?;
+    add(&env, &config, ".fa/a.txt", "common")?;
+    env.create_home_file(".fa/b.txt", "B")?; // not tracked before
+
+    add(&env, &config, ".fa", "common")?;
+
+    assert_eq!(listed_in(&env, ".fa")?, ["common"]);
+    assert_eq!(listed_in(&env, ".fa/a.txt")?.len(), 0);
+    env.assert_symlink_points_to(".fa", &env.common_path().join(".fa"));
+    assert_eq!(env.home_file_content(".fa/a.txt").as_deref(), Some("A"));
+    assert_eq!(env.home_file_content(".fa/b.txt").as_deref(), Some("B"));
+    env.assert_file_not_tracked(".fa/a.txt");
+    env.assert_file_tracked(".fa");
+    Ok(())
+}
+
+#[test]
+fn adding_a_folder_that_already_links_to_its_stored_copy_records_it() -> Result<()> {
+    let (env, config) = env()?;
+    // The state found on two machines: the file is tracked, the folder was
+    // linked into the repo by hand.
+    seed(&env, "common", ".s/SKILL.md", "keep me")?;
+    std::os::unix::fs::symlink(env.common_path().join(".s"), env.home_path(".s"))?;
+
+    add(&env, &config, ".s", "common")?;
+
+    assert_eq!(listed_in(&env, ".s")?, ["common"]);
+    assert_eq!(listed_in(&env, ".s/SKILL.md")?.len(), 0);
+    assert_eq!(
+        fs::read_to_string(env.common_path().join(".s/SKILL.md"))?,
+        "keep me"
+    );
+    env.assert_symlink_points_to(".s", &env.common_path().join(".s"));
+    env.assert_file_tracked(".s");
+    Ok(())
+}
