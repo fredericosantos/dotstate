@@ -257,3 +257,89 @@ fn sibling_with_different_content_is_reported_as_different() -> Result<()> {
     );
     Ok(())
 }
+
+/// Track `dir/file` in `layer`, linked from home like `add` does.
+fn tracked(env: &TestEnv, config: &Config, layer: &str, dir: &str) -> Result<String> {
+    let path = format!("{dir}/f.txt");
+    env.create_home_file(&path, "keep me")?;
+    add(env, config, &path, layer)?;
+    Ok(path)
+}
+
+#[test]
+fn remove_refuses_when_home_folder_links_into_repo() -> Result<()> {
+    let (env, config) = env()?;
+    for layer in ["common", "macbook-pro"] {
+        let dir = format!(".linked-{layer}");
+        let path = tracked(&env, &config, layer, &dir)?;
+        // Replace the home folder with a link to the stored folder.
+        fs::remove_dir_all(env.home_path(&dir))?;
+        std::os::unix::fs::symlink(env.repo_path.join(layer).join(&dir), env.home_path(&dir))?;
+
+        let err = SyncService::remove_file_from_layer(&config, &path, layer).unwrap_err();
+        assert!(
+            err.to_string().contains("links into the dotfiles repo"),
+            "{err}"
+        );
+        let stored = env.repo_path.join(layer).join(&path);
+        assert_eq!(
+            fs::read_to_string(&stored)?,
+            "keep me",
+            "{layer}: stored copy lost"
+        );
+        assert_eq!(
+            listed_in(&env, &path)?,
+            [layer],
+            "{layer}: manifest changed"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn remove_recreates_a_deleted_home_folder() -> Result<()> {
+    let (env, config) = env()?;
+    for layer in ["common", "macbook-pro"] {
+        let dir = format!(".gone-{layer}");
+        let path = tracked(&env, &config, layer, &dir)?;
+        fs::remove_dir_all(env.home_path(&dir))?;
+
+        let change = SyncService::remove_file_from_layer(&config, &path, layer)?;
+        assert_eq!(change, Some(HomeChange::Restored));
+        env.assert_home_regular_file(&path);
+        assert_eq!(env.home_file_content(&path).as_deref(), Some("keep me"));
+        assert!(!stored(&env, layer, &path));
+    }
+    Ok(())
+}
+
+#[test]
+fn remove_keeps_stored_copy_when_home_has_a_different_real_file() -> Result<()> {
+    let (env, config) = env()?;
+    let path = tracked(&env, &config, "common", ".differs")?;
+    fs::remove_file(env.home_path(&path))?;
+    fs::write(env.home_path(&path), "edited by hand")?;
+
+    assert!(SyncService::remove_file_from_layer(&config, &path, "common").is_err());
+    assert!(stored(&env, "common", &path));
+    assert_eq!(
+        env.home_file_content(&path).as_deref(),
+        Some("edited by hand")
+    );
+    assert_eq!(listed_in(&env, &path)?, ["common"]);
+    Ok(())
+}
+
+#[test]
+fn move_out_of_chain_refuses_when_home_folder_links_into_repo() -> Result<()> {
+    let (env, config) = env()?;
+    let path = tracked(&env, &config, "macbook-pro", ".mv")?;
+    fs::remove_dir_all(env.home_path(".mv"))?;
+    std::os::unix::fs::symlink(env.repo_path.join("macbook-pro/.mv"), env.home_path(".mv"))?;
+
+    assert!(SyncService::move_file(&config, &path, "macbook-pro", "linux", &[]).is_err());
+    assert!(stored(&env, "macbook-pro", &path));
+    assert!(!stored(&env, "linux", &path));
+    assert_eq!(listed_in(&env, &path)?, ["macbook-pro"]);
+    Ok(())
+}

@@ -61,6 +61,17 @@ pub struct SiblingCopy {
     pub same_content: bool,
 }
 
+/// Copy a stored file or directory to `target`.
+fn copy_content(content: &Path, target: &Path) -> Result<()> {
+    if content.is_dir() {
+        copy_dir_all(content, target).context("Failed to restore directory from repo")
+    } else {
+        std::fs::copy(content, target)
+            .map(|_| ())
+            .context("Failed to restore file from repo")
+    }
+}
+
 /// Delete a stored file or directory, if present.
 fn remove_path(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
@@ -182,12 +193,12 @@ impl SyncService {
         files.sort();
         manifest.save(repo_path)?;
 
+        // Adding never removes the winning copy, so there is nothing to restore.
         Self::reconcile_home(
             config,
             &manifest,
             relative_path,
             before.as_deref(),
-            &repo_file_path,
             backup_enabled,
         )?;
 
@@ -218,19 +229,21 @@ impl SyncService {
             return Ok(None);
         }
         files.retain(|f| f != relative_path);
-        manifest.save(repo_path)?;
 
         info!("Removing {} from layer '{}'", relative_path, layer);
         let repo_file_path = repo_path.join(layer).join(relative_path);
-        // Reconcile while the stored copy still exists: a restore reads it.
-        let change = Self::reconcile_home(
-            config,
-            &manifest,
-            relative_path,
-            before.as_deref(),
-            &repo_file_path,
-            false,
-        )?;
+        let leaving = Self::leaves_chain(config, &manifest, relative_path, before.as_deref())?;
+        // A restore runs and is checked before anything is saved or deleted:
+        // if it fails, the manifest and the stored copy are unchanged.
+        if let Some(b) = &leaving {
+            Self::restore_home(config, relative_path, &repo_file_path, b)?;
+        }
+        manifest.save(repo_path)?;
+        let change = if leaving.is_some() {
+            HomeChange::Restored
+        } else {
+            Self::reconcile_home(config, &manifest, relative_path, before.as_deref(), false)?
+        };
         remove_path(&repo_file_path)?;
 
         Ok(Some(change))
@@ -273,6 +286,21 @@ impl SyncService {
         let before = Self::winning_layer(config, &manifest, relative_path)?;
         let source = repo_path.join(from).join(relative_path);
         let dest = repo_path.join(to).join(relative_path);
+
+        manifest
+            .layer_files_mut(from)?
+            .retain(|f| f != relative_path);
+        let files = manifest.layer_files_mut(to)?;
+        files.push(relative_path.to_string());
+        files.sort();
+
+        // Restore first (from the stored copy, before it moves), so a failed
+        // restore leaves storage and manifest unchanged.
+        let leaving = Self::leaves_chain(config, &manifest, relative_path, before.as_deref())?;
+        if let Some(b) = &leaving {
+            Self::restore_home(config, relative_path, &source, b)?;
+        }
+
         if source.symlink_metadata().is_ok() {
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).context("Failed to create directory")?;
@@ -281,23 +309,13 @@ impl SyncService {
             std::fs::rename(&source, &dest)
                 .with_context(|| format!("Failed to move {source:?} to {dest:?}"))?;
         }
-
-        manifest
-            .layer_files_mut(from)?
-            .retain(|f| f != relative_path);
-        let files = manifest.layer_files_mut(to)?;
-        files.push(relative_path.to_string());
-        files.sort();
         manifest.save(repo_path)?;
 
-        let mut change = Self::reconcile_home(
-            config,
-            &manifest,
-            relative_path,
-            before.as_deref(),
-            &dest,
-            false,
-        )?;
+        let mut change = if leaving.is_some() {
+            HomeChange::Restored
+        } else {
+            Self::reconcile_home(config, &manifest, relative_path, before.as_deref(), false)?
+        };
 
         for profile in dedupe {
             info!("Removing duplicate {} from '{}'", relative_path, profile);
@@ -394,50 +412,112 @@ impl SyncService {
             .map(|f| f.source_profile))
     }
 
-    /// Make the home path match layer priority after a manifest change.
-    ///
-    /// `before` is the winning layer before the change; `content` is where the
-    /// file's content now is, used when the file left the active chain.
+    /// Link the home path to the winning layer after a manifest change, if
+    /// the winner changed. A file that left the active chain is handled by
+    /// [`Self::restore_home`] instead, before the change is saved.
     fn reconcile_home(
         config: &Config,
         manifest: &ProfileManifest,
         relative_path: &str,
         before: Option<&str>,
-        content: &Path,
         backup_enabled: bool,
     ) -> Result<HomeChange> {
-        let repo_path = &config.repo_path;
-        match (
-            before,
-            Self::winning_layer(config, manifest, relative_path)?,
-        ) {
-            (b, Some(after)) if b != Some(after.as_str()) => {
+        match Self::winning_layer(config, manifest, relative_path)? {
+            Some(after) if before != Some(after.as_str()) => {
                 let mut symlink_mgr =
-                    SymlinkManager::new_with_backup(repo_path.clone(), backup_enabled)?;
+                    SymlinkManager::new_with_backup(config.repo_path.clone(), backup_enabled)?;
                 let op = symlink_mgr.add_symlink_to_profile(&after, relative_path)?;
                 if let crate::utils::symlink_manager::OperationStatus::Failed(e) = op.status {
                     anyhow::bail!("Failed to link {relative_path} to '{after}': {e}");
                 }
                 Ok(HomeChange::Linked(after))
             }
-            (Some(b), None) => {
-                let target = get_home_dir().join(relative_path);
-                if target.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                    std::fs::remove_file(&target).context("Failed to remove symlink")?;
-                    if content.is_dir() {
-                        copy_dir_all(content, &target)
-                            .context("Failed to restore directory from repo")?;
-                    } else if content.exists() {
-                        std::fs::copy(content, &target)
-                            .context("Failed to restore file from repo")?;
-                    }
-                }
-                SymlinkManager::new(repo_path.clone())?
-                    .remove_symlink_from_tracking(b, relative_path)?;
-                Ok(HomeChange::Restored)
-            }
             _ => Ok(HomeChange::Unchanged),
         }
+    }
+
+    /// The layer the home path linked from, if the (unsaved) manifest change
+    /// takes the file out of the active chain entirely.
+    fn leaves_chain(
+        config: &Config,
+        manifest_after: &ProfileManifest,
+        relative_path: &str,
+        before: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(match before {
+            Some(b) if Self::winning_layer(config, manifest_after, relative_path)?.is_none() => {
+                Some(b.to_string())
+            }
+            _ => None,
+        })
+    }
+
+    /// Put a real copy of `content` at the home path and check it, so the
+    /// stored copy can be deleted or moved safely. Errors, changing nothing
+    /// stored, when the home path is inside the repo (a parent directory links
+    /// there), when the stored copy is missing, or when the home copy does not
+    /// match it afterwards.
+    fn restore_home(
+        config: &Config,
+        relative_path: &str,
+        content: &Path,
+        linked_layer: &str,
+    ) -> Result<()> {
+        let target = get_home_dir().join(relative_path);
+        let parent = target
+            .parent()
+            .context("Home path has no parent directory")?;
+
+        // Check the nearest existing ancestor: a missing parent is created
+        // below, and it must not be created inside the repo.
+        let repo_real = std::fs::canonicalize(&config.repo_path)
+            .context("Failed to resolve the repository path")?;
+        let existing = parent
+            .ancestors()
+            .find(|a| a.exists())
+            .context("No existing ancestor of the home path")?;
+        let existing_real = std::fs::canonicalize(existing)
+            .with_context(|| format!("Failed to resolve {existing:?}"))?;
+        if existing_real.starts_with(&repo_real) {
+            anyhow::bail!(
+                "Cannot restore ~/{relative_path}: {} links into the dotfiles repo, so the home \
+                 path is the stored copy itself. Nothing was changed. Replace that link with a \
+                 real directory, or track the directory instead of the file",
+                existing.display()
+            );
+        }
+        if content.symlink_metadata().is_err() {
+            anyhow::bail!(
+                "Cannot restore ~/{relative_path}: the stored copy {} is missing. Nothing was changed",
+                content.display()
+            );
+        }
+
+        std::fs::create_dir_all(parent).with_context(|| format!("Failed to create {parent:?}"))?;
+        match target.symlink_metadata() {
+            Ok(m) if m.is_symlink() => {
+                std::fs::remove_file(&target).context("Failed to remove symlink")?;
+                copy_content(content, &target)?;
+            }
+            Ok(_) => {} // a real file is already there: keep it, checked below
+            Err(_) => copy_content(content, &target)?,
+        }
+
+        // ponytail: directories are compared by entry names only (shared
+        // helper); a full recursive compare if partial copies ever show up.
+        let restored = target.symlink_metadata().is_ok_and(|m| !m.is_symlink())
+            && crate::utils::move_to_common_validation::files_have_same_content(content, &target)?;
+        if !restored {
+            anyhow::bail!(
+                "~/{relative_path} does not match the stored copy {}, so the stored copy was \
+                 kept and the manifest was not changed",
+                content.display()
+            );
+        }
+
+        SymlinkManager::new(config.repo_path.clone())?
+            .remove_symlink_from_tracking(linked_layer, relative_path)?;
+        Ok(())
     }
 
     /// Get the set of synced files for a profile.

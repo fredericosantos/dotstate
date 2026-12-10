@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Files**: `remove` (and `move` out of the active chain) no longer deletes the stored copy when the home path cannot get a real copy back. The restore now runs first: a missing home folder is recreated, and if a home folder links into the dotfiles repo, or the restored copy does not match, the command fails and changes nothing. Before, it deleted the stored file and reported a successful restore.
 - **Symlinks**: Activation (and `doctor --fix`) no longer replaces a tracked file whose parent directory is itself a link into the dotfiles repo. That file is the stored copy, so replacing it deleted the stored content and left a link to itself. The link now fails with a message to track the directory instead.
 - **CLI**: `dotstate add` with a path outside the home directory now fails. It used to copy the file onto itself. A relative path under a symlinked directory (for example `/var` on macOS) now resolves correctly.
 - **Symlinks**: A common file overridden by a profile layer is no longer linked back to `common` after `sync` pulls, and each target now has one tracking entry with the most specific source. Before, `doctor` reported "symlinks point to wrong targets" for these files and `doctor --fix` could not clear it.
