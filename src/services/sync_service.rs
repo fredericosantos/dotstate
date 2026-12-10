@@ -41,6 +41,36 @@ pub enum RemoveFileResult {
     NotSynced,
 }
 
+/// What a layer change did to the home path, for the active profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeChange {
+    /// The home path was not touched: the changed layer is not in the active
+    /// chain, or a more specific layer still wins.
+    Unchanged,
+    /// The home path now links to this layer's copy.
+    Linked(String),
+    /// The file left the active chain; its content is back as a regular file.
+    Restored,
+}
+
+/// A profile's own copy of a file that would otherwise inherit it after a move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingCopy {
+    pub profile: String,
+    /// Same content as the file being moved.
+    pub same_content: bool,
+}
+
+/// Delete a stored file or directory, if present.
+fn remove_path(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path)
+            .with_context(|| format!("Failed to remove directory {path:?}")),
+        Ok(_) => std::fs::remove_file(path).with_context(|| format!("Failed to remove {path:?}")),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Service for file synchronization operations.
 ///
 /// This service provides a clean interface for file sync operations without
@@ -48,40 +78,51 @@ pub enum RemoveFileResult {
 pub struct SyncService;
 
 impl SyncService {
-    /// Add a file to sync.
-    ///
-    /// This is the unified function that handles both regular dotfiles and custom files.
-    /// It performs the following operations:
-    /// 1. Validates the operation is safe
-    /// 2. Copies the file to the repository
-    /// 3. Creates a symlink from home to repo
-    /// 4. Updates the profile manifest
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Application configuration.
-    /// * `full_path` - Full path to the source file.
-    /// * `relative_path` - Path relative to home directory.
-    /// * `backup_enabled` - Whether to enable backups.
-    ///
-    /// # Returns
-    ///
-    /// Result indicating success, already synced, or validation failure.
+    /// Add a file to the active profile. See [`Self::add_file_to_layer`].
     pub fn add_file_to_sync(
         config: &Config,
         full_path: &Path,
         relative_path: &str,
         backup_enabled: bool,
     ) -> Result<AddFileResult> {
-        let profile_name = &config.active_profile;
+        Self::add_file_to_layer(
+            config,
+            full_path,
+            relative_path,
+            &config.active_profile,
+            backup_enabled,
+        )
+    }
+
+    /// Remove a file from the active profile. See [`Self::remove_file_from_layer`].
+    pub fn remove_file_from_sync(config: &Config, relative_path: &str) -> Result<RemoveFileResult> {
+        Ok(
+            match Self::remove_file_from_layer(config, relative_path, &config.active_profile)? {
+                Some(_) => RemoveFileResult::Success,
+                None => RemoveFileResult::NotSynced,
+            },
+        )
+    }
+
+    /// Add a file to a layer: `"common"` or any profile, active or not.
+    ///
+    /// Copies the file into `<repo>/<layer>/` and lists it in the manifest.
+    /// The home path then follows layer priority for the active profile: it
+    /// links to the new copy only if that copy wins (see [`HomeChange`]).
+    pub fn add_file_to_layer(
+        config: &Config,
+        full_path: &Path,
+        relative_path: &str,
+        layer: &str,
+        backup_enabled: bool,
+    ) -> Result<AddFileResult> {
         let repo_path = &config.repo_path;
+        let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
+        let previously_synced: HashSet<String> =
+            manifest.layer_files(layer)?.iter().cloned().collect();
 
-        // Get previously synced files
-        let previously_synced = Self::get_synced_files(repo_path, profile_name)?;
-
-        // Check if already synced
         if previously_synced.contains(relative_path) {
-            debug!("File already synced: {}", relative_path);
+            debug!("File already synced in '{}': {}", layer, relative_path);
             return Ok(AddFileResult::AlreadySynced);
         }
 
@@ -100,28 +141,20 @@ impl SyncService {
             return Ok(AddFileResult::ValidationFailed(error_msg));
         }
 
-        // Create file manager for symlink resolution
         let file_manager = FileManager::new()?;
+        let target_path = get_home_dir().join(relative_path);
+        let repo_file_path = repo_path.join(layer).join(relative_path);
 
-        // Validate symlink can be created before deleting original file
-        let home_dir = get_home_dir();
-        let target_path = home_dir.join(relative_path);
-        let profile_path = repo_path.join(profile_name);
-        let repo_file_path = profile_path.join(relative_path);
-
-        // Handle symlinks: resolve to original file for validation
-        let original_source = if file_manager.is_symlink(full_path) {
+        // A home path that is itself a symlink contributes the file it points to.
+        let source_path = if file_manager.is_symlink(full_path) {
             file_manager.resolve_symlink(full_path)?
         } else {
             full_path.to_path_buf()
         };
 
-        let symlink_validation = sync_validation::validate_symlink_creation(
-            &original_source,
-            &repo_file_path,
-            &target_path,
-        )
-        .context("Failed to validate symlink creation")?;
+        let symlink_validation =
+            sync_validation::validate_symlink_creation(&source_path, &repo_file_path, &target_path)
+                .context("Failed to validate symlink creation")?;
         if !symlink_validation.is_safe {
             let error_msg = symlink_validation
                 .error_message
@@ -133,143 +166,278 @@ impl SyncService {
             return Ok(AddFileResult::ValidationFailed(error_msg));
         }
 
-        info!(
-            "Adding file to sync: {} (profile: {})",
-            relative_path, profile_name
-        );
-        debug!("Source path: {:?}", full_path);
-        debug!("Repo destination: {:?}", repo_file_path);
-        debug!("Symlink target: {:?}", target_path);
+        info!("Adding {} to layer '{}'", relative_path, layer);
 
-        // Create parent directories
         if let Some(parent) = repo_file_path.parent() {
-            if !parent.exists() {
-                debug!("Creating repo directory: {:?}", parent);
-            }
             std::fs::create_dir_all(parent).context("Failed to create repo directory")?;
         }
-
-        // Handle symlinks: resolve to original file
-        let source_path = if file_manager.is_symlink(full_path) {
-            debug!("Resolving symlink: {:?}", full_path);
-            let resolved = file_manager.resolve_symlink(full_path)?;
-            debug!("Resolved symlink to: {:?}", resolved);
-            resolved
-        } else {
-            full_path.to_path_buf()
-        };
-
-        // Copy to repo FIRST (before deleting original)
-        // This ensures we have a backup before any destructive operations
-        info!("Copying file to repository...");
+        // Copy to repo FIRST (before the home path is replaced by a link).
         file_manager
             .copy_to_repo(&source_path, &repo_file_path)
             .context("Failed to copy file to repo")?;
-        info!("Successfully copied file to repository");
 
-        // Create symlink using SymlinkManager
-        info!("Creating symlink...");
-        let mut symlink_mgr = SymlinkManager::new_with_backup(repo_path.clone(), backup_enabled)?;
-        symlink_mgr
-            .add_symlink_to_profile(profile_name, relative_path)
-            .context("Failed to create symlink")?;
-        info!("Successfully created symlink");
+        let before = Self::winning_layer(config, &manifest, relative_path)?;
+        let files = manifest.layer_files_mut(layer)?;
+        files.push(relative_path.to_string());
+        files.sort();
+        manifest.save(repo_path)?;
 
-        // Update manifest
-        info!("Updating profile manifest...");
-        Self::add_file_to_manifest(repo_path, profile_name, relative_path)?;
+        Self::reconcile_home(
+            config,
+            &manifest,
+            relative_path,
+            before.as_deref(),
+            &repo_file_path,
+            backup_enabled,
+        )?;
 
-        info!("Successfully added file to sync: {}", relative_path);
+        info!("Added {} to layer '{}'", relative_path, layer);
         Ok(AddFileResult::Success)
     }
 
-    /// Remove a file from sync.
+    /// Remove a file from a layer: `"common"` or any profile, active or not.
     ///
-    /// This performs the following operations:
-    /// 1. Removes the symlink from home
-    /// 2. Restores the file from the repository
-    /// 3. Removes the file from the repository
-    /// 4. Updates the profile manifest
+    /// Deletes the stored copy and the manifest entry. If that copy was the
+    /// one the home path linked to, the home path falls back to the next
+    /// layer's copy, or gets the content back as a regular file when no other
+    /// layer in the active chain has it.
     ///
-    /// # Arguments
-    ///
-    /// * `config` - Application configuration.
-    /// * `relative_path` - Path relative to home directory.
-    ///
-    /// # Returns
-    ///
-    /// Result indicating success or that file was not synced.
-    pub fn remove_file_from_sync(config: &Config, relative_path: &str) -> Result<RemoveFileResult> {
-        let profile_name = &config.active_profile;
+    /// Returns `None` when the layer does not track the file.
+    pub fn remove_file_from_layer(
+        config: &Config,
+        relative_path: &str,
+        layer: &str,
+    ) -> Result<Option<HomeChange>> {
         let repo_path = &config.repo_path;
-        let home_dir = get_home_dir();
+        let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
+        let before = Self::winning_layer(config, &manifest, relative_path)?;
 
-        // Get previously synced files
-        let previously_synced = Self::get_synced_files(repo_path, profile_name)?;
+        let files = manifest.layer_files_mut(layer)?;
+        if !files.iter().any(|f| f == relative_path) {
+            debug!("{} is not tracked in '{}'", relative_path, layer);
+            return Ok(None);
+        }
+        files.retain(|f| f != relative_path);
+        manifest.save(repo_path)?;
 
-        if !previously_synced.contains(relative_path) {
-            debug!("File not synced, skipping removal: {}", relative_path);
-            return Ok(RemoveFileResult::NotSynced);
+        info!("Removing {} from layer '{}'", relative_path, layer);
+        let repo_file_path = repo_path.join(layer).join(relative_path);
+        // Reconcile while the stored copy still exists: a restore reads it.
+        let change = Self::reconcile_home(
+            config,
+            &manifest,
+            relative_path,
+            before.as_deref(),
+            &repo_file_path,
+            false,
+        )?;
+        remove_path(&repo_file_path)?;
+
+        Ok(Some(change))
+    }
+
+    /// Move a file between layers (`"common"` or profiles) in one step.
+    ///
+    /// Renames the stored copy and moves the manifest entry; the content never
+    /// passes through `$HOME`. The home path then follows layer priority (see
+    /// [`HomeChange`]). After the move, the copies in `dedupe` (profiles that
+    /// would inherit `to`, from [`Self::sibling_copies`]) are removed.
+    ///
+    /// This is the one implementation of "move" for the CLI and the TUI.
+    pub fn move_file(
+        config: &Config,
+        relative_path: &str,
+        from: &str,
+        to: &str,
+        dedupe: &[String],
+    ) -> Result<HomeChange> {
+        let repo_path = &config.repo_path;
+        if from == to {
+            anyhow::bail!("'{relative_path}' is already in '{to}'");
+        }
+        let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
+        if !manifest
+            .layer_files(from)?
+            .iter()
+            .any(|f| f == relative_path)
+        {
+            anyhow::bail!("'{relative_path}' is not tracked in '{from}'");
+        }
+        if manifest.layer_files(to)?.iter().any(|f| f == relative_path) {
+            anyhow::bail!(
+                "'{relative_path}' is already tracked in '{to}'. Remove one of the two copies first"
+            );
         }
 
-        info!(
-            "Removing file from sync: {} (profile: {})",
-            relative_path, profile_name
-        );
+        info!("Moving {} from '{}' to '{}'", relative_path, from, to);
+        let before = Self::winning_layer(config, &manifest, relative_path)?;
+        let source = repo_path.join(from).join(relative_path);
+        let dest = repo_path.join(to).join(relative_path);
+        if source.symlink_metadata().is_ok() {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).context("Failed to create directory")?;
+            }
+            // Same repository, so a rename never crosses a filesystem.
+            std::fs::rename(&source, &dest)
+                .with_context(|| format!("Failed to move {source:?} to {dest:?}"))?;
+        }
 
-        let target_path = home_dir.join(relative_path);
-        let repo_file_path = repo_path.join(profile_name).join(relative_path);
+        manifest
+            .layer_files_mut(from)?
+            .retain(|f| f != relative_path);
+        let files = manifest.layer_files_mut(to)?;
+        files.push(relative_path.to_string());
+        files.sort();
+        manifest.save(repo_path)?;
 
-        // Restore file from repo if symlink exists
-        if let Ok(metadata) = target_path.symlink_metadata() {
-            if metadata.is_symlink() {
-                // Remove symlink
-                std::fs::remove_file(&target_path).context("Failed to remove symlink")?;
+        let mut change = Self::reconcile_home(
+            config,
+            &manifest,
+            relative_path,
+            before.as_deref(),
+            &dest,
+            false,
+        )?;
 
-                // Copy file from repo back to home
-                if repo_file_path.exists() {
-                    if repo_file_path.is_dir() {
-                        copy_dir_all(&repo_file_path, &target_path)
-                            .context("Failed to restore directory from repo")?;
-                    } else {
-                        std::fs::copy(&repo_file_path, &target_path)
-                            .context("Failed to restore file from repo")?;
-                    }
+        for profile in dedupe {
+            info!("Removing duplicate {} from '{}'", relative_path, profile);
+            if let Some(c) = Self::remove_file_from_layer(config, relative_path, profile)? {
+                if c != HomeChange::Unchanged {
+                    change = c;
                 }
             }
         }
 
-        // Update symlink tracking - remove only the specific file
-        let mut symlink_mgr = SymlinkManager::new(repo_path.clone())?;
+        Ok(change)
+    }
 
-        // Remove the specific symlink from tracking
-        // Note: We already removed the actual symlink and restored the file above (lines 227-244)
-        // This just updates the tracking data without touching other symlinks
-        symlink_mgr.remove_symlink_from_tracking(profile_name, relative_path)?;
-
-        // Remove from repo
-        if repo_file_path.exists() {
-            if repo_file_path.is_dir() {
-                std::fs::remove_dir_all(&repo_file_path)
-                    .context("Failed to remove directory from repo")?;
-            } else {
-                std::fs::remove_file(&repo_file_path).context("Failed to remove file from repo")?;
+    /// Profiles (other than `from` and `to`) with their own copy of the file
+    /// that would otherwise inherit it from `to`: every profile when `to` is
+    /// common, else the profiles whose chain contains `to`.
+    pub fn sibling_copies(
+        repo_path: &Path,
+        relative_path: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<SiblingCopy>> {
+        let manifest = ProfileManifest::load_or_backfill(repo_path)?;
+        let moved = repo_path.join(from).join(relative_path);
+        let mut copies = Vec::new();
+        for profile in &manifest.profiles {
+            if profile.name == from
+                || profile.name == to
+                || !profile.synced_files.iter().any(|f| f == relative_path)
+            {
+                continue;
             }
+            let inherits_to = to == "common"
+                || manifest
+                    .inheritance_chain(&profile.name)?
+                    .iter()
+                    .any(|p| p == to);
+            if !inherits_to {
+                continue;
+            }
+            let other = repo_path.join(&profile.name).join(relative_path);
+            let same_content = moved.exists()
+                && other.exists()
+                && crate::utils::move_to_common_validation::files_have_same_content(
+                    &moved, &other,
+                )?;
+            copies.push(SiblingCopy {
+                profile: profile.name.clone(),
+                same_content,
+            });
         }
+        Ok(copies)
+    }
 
-        // Update manifest - remove the file from the synced files list
-        let remaining_files: Vec<String> = previously_synced
+    /// The layer to move a file from when none is named: the only layer that
+    /// tracks it, else the layer the active profile links it from.
+    pub fn move_source(config: &Config, relative_path: &str) -> Result<String> {
+        let manifest = ProfileManifest::load_or_backfill(&config.repo_path)?;
+        let mut layers: Vec<String> = manifest
+            .profiles
             .iter()
-            .filter(|f| *f != relative_path)
-            .cloned()
+            .filter(|p| p.synced_files.iter().any(|f| f == relative_path))
+            .map(|p| p.name.clone())
             .collect();
+        if manifest.is_common_file(relative_path) {
+            layers.insert(0, "common".to_string());
+        }
+        match layers.len() {
+            0 => anyhow::bail!("'{relative_path}' is not tracked in any profile or in common"),
+            1 => Ok(layers.remove(0)),
+            _ => match Self::winning_layer(config, &manifest, relative_path)? {
+                Some(active) if layers.contains(&active) => Ok(active),
+                _ => anyhow::bail!(
+                    "'{relative_path}' is tracked in {}. Pass --from to pick one",
+                    layers.join(", ")
+                ),
+            },
+        }
+    }
 
-        let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
-        manifest.update_synced_files(profile_name, remaining_files)?;
-        manifest.save(repo_path)?;
+    /// The layer whose copy the active profile links `relative_path` from.
+    fn winning_layer(
+        config: &Config,
+        manifest: &ProfileManifest,
+        relative_path: &str,
+    ) -> Result<Option<String>> {
+        if !manifest.has_profile(&config.active_profile) {
+            return Ok(None);
+        }
+        Ok(manifest
+            .resolve_files(&config.active_profile)?
+            .into_iter()
+            .find(|f| f.relative_path == relative_path)
+            .map(|f| f.source_profile))
+    }
 
-        info!("Successfully removed file from sync: {}", relative_path);
-        Ok(RemoveFileResult::Success)
+    /// Make the home path match layer priority after a manifest change.
+    ///
+    /// `before` is the winning layer before the change; `content` is where the
+    /// file's content now is, used when the file left the active chain.
+    fn reconcile_home(
+        config: &Config,
+        manifest: &ProfileManifest,
+        relative_path: &str,
+        before: Option<&str>,
+        content: &Path,
+        backup_enabled: bool,
+    ) -> Result<HomeChange> {
+        let repo_path = &config.repo_path;
+        match (
+            before,
+            Self::winning_layer(config, manifest, relative_path)?,
+        ) {
+            (b, Some(after)) if b != Some(after.as_str()) => {
+                let mut symlink_mgr =
+                    SymlinkManager::new_with_backup(repo_path.clone(), backup_enabled)?;
+                let op = symlink_mgr.add_symlink_to_profile(&after, relative_path)?;
+                if let crate::utils::symlink_manager::OperationStatus::Failed(e) = op.status {
+                    anyhow::bail!("Failed to link {relative_path} to '{after}': {e}");
+                }
+                Ok(HomeChange::Linked(after))
+            }
+            (Some(b), None) => {
+                let target = get_home_dir().join(relative_path);
+                if target.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                    std::fs::remove_file(&target).context("Failed to remove symlink")?;
+                    if content.is_dir() {
+                        copy_dir_all(content, &target)
+                            .context("Failed to restore directory from repo")?;
+                    } else if content.exists() {
+                        std::fs::copy(content, &target)
+                            .context("Failed to restore file from repo")?;
+                    }
+                }
+                SymlinkManager::new(repo_path.clone())?
+                    .remove_symlink_from_tracking(b, relative_path)?;
+                Ok(HomeChange::Restored)
+            }
+            _ => Ok(HomeChange::Unchanged),
+        }
     }
 
     /// Get the set of synced files for a profile.
@@ -290,36 +458,6 @@ impl SyncService {
             .find(|p| p.name == profile_name)
             .map(|p| p.synced_files.into_iter().collect())
             .unwrap_or_default())
-    }
-
-    /// Add a file path to the manifest for a profile.
-    fn add_file_to_manifest(
-        repo_path: &Path,
-        profile_name: &str,
-        relative_path: &str,
-    ) -> Result<()> {
-        let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
-        let current_files = manifest
-            .profiles
-            .iter()
-            .find(|p| p.name == profile_name)
-            .map(|p| p.synced_files.clone())
-            .unwrap_or_default();
-
-        if current_files.contains(&relative_path.to_string()) {
-            debug!("File already in manifest, skipping update");
-        } else {
-            debug!(
-                "Adding {} to manifest for profile {}",
-                relative_path, profile_name
-            );
-            let mut new_files = current_files;
-            new_files.push(relative_path.to_string());
-            manifest.update_synced_files(profile_name, new_files)?;
-            manifest.save(repo_path)?;
-            info!("Updated manifest with new file: {}", relative_path);
-        }
-        Ok(())
     }
 
     /// Scan for dotfiles and return the list.
@@ -545,421 +683,54 @@ impl SyncService {
     // Common File Methods - For files shared across all profiles
     // ============================================================================
 
-    /// Add a file to common (shared across all profiles).
-    ///
-    /// This performs the following operations:
-    /// 1. Validates the operation is safe
-    /// 2. Copies the file to the common folder in the repository
-    /// 3. Creates a symlink from home to the common folder
-    /// 4. Updates the manifest
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Application configuration.
-    /// * `full_path` - Full path to the source file.
-    /// * `relative_path` - Path relative to home directory.
-    /// * `backup_enabled` - Whether to enable backups.
-    ///
-    /// # Returns
-    ///
-    /// Result indicating success, already synced, or validation failure.
+    /// Add a file to common. See [`Self::add_file_to_layer`].
     pub fn add_common_file_to_sync(
         config: &Config,
         full_path: &Path,
         relative_path: &str,
         backup_enabled: bool,
     ) -> Result<AddFileResult> {
-        let repo_path = &config.repo_path;
-
-        // Load manifest to check if already in common
-        let manifest = ProfileManifest::load_or_backfill(repo_path)?;
-        if manifest.is_common_file(relative_path) {
-            debug!("File already in common: {}", relative_path);
-            return Ok(AddFileResult::AlreadySynced);
-        }
-
-        // VALIDATE BEFORE ANY OPERATIONS
-        let previously_synced = Self::get_synced_files(repo_path, &config.active_profile)?;
-        let validation = sync_validation::validate_before_sync(
-            relative_path,
-            full_path,
-            &previously_synced,
-            repo_path,
-        );
-        if !validation.is_safe {
-            let error_msg = validation
-                .error_message
-                .unwrap_or_else(|| "Cannot add this file to common".to_string());
-            warn!(
-                "Validation failed for common file {}: {}",
-                relative_path, error_msg
-            );
-            return Ok(AddFileResult::ValidationFailed(error_msg));
-        }
-
-        // Create file manager for symlink resolution
-        let file_manager = FileManager::new()?;
-
-        // Validate symlink can be created
-        let home_dir = get_home_dir();
-        let target_path = home_dir.join(relative_path);
-        let common_path = repo_path.join("common");
-        let repo_file_path = common_path.join(relative_path);
-
-        // Handle symlinks: resolve to original file for validation
-        let original_source = if file_manager.is_symlink(full_path) {
-            file_manager.resolve_symlink(full_path)?
-        } else {
-            full_path.to_path_buf()
-        };
-
-        let symlink_validation = sync_validation::validate_symlink_creation(
-            &original_source,
-            &repo_file_path,
-            &target_path,
-        )
-        .context("Failed to validate symlink creation")?;
-        if !symlink_validation.is_safe {
-            let error_msg = symlink_validation
-                .error_message
-                .unwrap_or_else(|| "Cannot create symlink".to_string());
-            warn!(
-                "Symlink validation failed for common file {}: {}",
-                relative_path, error_msg
-            );
-            return Ok(AddFileResult::ValidationFailed(error_msg));
-        }
-
-        info!("Adding common file to sync: {}", relative_path);
-
-        // Ensure common directory exists
-        std::fs::create_dir_all(&common_path).context("Failed to create common directory")?;
-
-        // Create parent directories
-        if let Some(parent) = repo_file_path.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent).context("Failed to create directory")?;
-            }
-        }
-
-        // Handle symlinks: resolve to original file
-        let source_path = if file_manager.is_symlink(full_path) {
-            file_manager.resolve_symlink(full_path)?
-        } else {
-            full_path.to_path_buf()
-        };
-
-        // Copy to common folder in repo
-        info!("Copying file to common folder...");
-        file_manager
-            .copy_to_repo(&source_path, &repo_file_path)
-            .context("Failed to copy file to common folder")?;
-
-        // Create symlink using SymlinkManager
-        info!("Creating symlink...");
-        let mut symlink_mgr = SymlinkManager::new_with_backup(repo_path.clone(), backup_enabled)?;
-        symlink_mgr
-            .add_common_symlink(relative_path)
-            .context("Failed to create symlink")?;
-
-        // Update manifest
-        info!("Updating manifest...");
-        let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
-        manifest.add_common_file(relative_path);
-        manifest.save(repo_path)?;
-
-        info!("Successfully added common file: {}", relative_path);
-        Ok(AddFileResult::Success)
+        Self::add_file_to_layer(config, full_path, relative_path, "common", backup_enabled)
     }
 
-    /// Remove a file from common.
-    ///
-    /// This performs the following operations:
-    /// 1. Removes the symlink from home
-    /// 2. Restores the file from the common folder
-    /// 3. Removes the file from the common folder
-    /// 4. Updates the manifest
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Application configuration.
-    /// * `relative_path` - Path relative to home directory.
-    ///
-    /// # Returns
-    ///
-    /// Result indicating success or that file was not in common.
+    /// Remove a file from common. See [`Self::remove_file_from_layer`].
     pub fn remove_common_file_from_sync(
         config: &Config,
         relative_path: &str,
     ) -> Result<RemoveFileResult> {
-        let repo_path = &config.repo_path;
-        let home_dir = get_home_dir();
-
-        // Load manifest to check if in common
-        let manifest = ProfileManifest::load_or_backfill(repo_path)?;
-        if !manifest.is_common_file(relative_path) {
-            debug!("File not in common, skipping removal: {}", relative_path);
-            return Ok(RemoveFileResult::NotSynced);
-        }
-
-        info!("Removing common file from sync: {}", relative_path);
-
-        let target_path = home_dir.join(relative_path);
-        let common_path = repo_path.join("common");
-        let repo_file_path = common_path.join(relative_path);
-
-        // Restore file from common folder if symlink exists
-        if let Ok(metadata) = target_path.symlink_metadata() {
-            if metadata.is_symlink() {
-                // Remove symlink
-                std::fs::remove_file(&target_path).context("Failed to remove symlink")?;
-
-                // Copy file from common folder back to home
-                if repo_file_path.exists() {
-                    if repo_file_path.is_dir() {
-                        copy_dir_all(&repo_file_path, &target_path)
-                            .context("Failed to restore directory from common")?;
-                    } else {
-                        std::fs::copy(&repo_file_path, &target_path)
-                            .context("Failed to restore file from common")?;
-                    }
-                }
-            }
-        }
-
-        // Update symlink tracking
-        let mut symlink_mgr = SymlinkManager::new(repo_path.clone())?;
-        symlink_mgr.remove_common_symlink_from_tracking(relative_path)?;
-
-        // Remove from common folder
-        if repo_file_path.exists() {
-            if repo_file_path.is_dir() {
-                std::fs::remove_dir_all(&repo_file_path)
-                    .context("Failed to remove directory from common")?;
-            } else {
-                std::fs::remove_file(&repo_file_path)
-                    .context("Failed to remove file from common")?;
-            }
-        }
-
-        // Update manifest
-        let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
-        manifest.remove_common_file(relative_path);
-        manifest.save(repo_path)?;
-
-        info!("Successfully removed common file: {}", relative_path);
-        Ok(RemoveFileResult::Success)
+        Ok(
+            match Self::remove_file_from_layer(config, relative_path, "common")? {
+                Some(_) => RemoveFileResult::Success,
+                None => RemoveFileResult::NotSynced,
+            },
+        )
     }
 
-    /// Move a file from a profile to common, cleaning up specified profiles.
-    ///
-    /// This is the validated version that handles cleanup of the same file
-    /// in other profiles before moving to common.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Application configuration.
-    /// * `relative_path` - Path relative to home directory.
-    /// * `profiles_to_cleanup` - Profiles that have the same file and should be cleaned up.
-    ///
-    /// # Returns
-    ///
-    /// Result indicating success or failure.
+    /// Move a file from the active profile to common, removing the copies in
+    /// `profiles_to_cleanup`. See [`Self::move_file`].
     pub fn move_to_common_with_cleanup(
         config: &Config,
         relative_path: &str,
         profiles_to_cleanup: &[String],
     ) -> Result<()> {
-        let repo_path = &config.repo_path;
-        let profile_name = &config.active_profile;
-
-        info!(
-            "Moving {} from profile '{}' to common (cleaning up {} profiles)",
+        Self::move_file(
+            config,
             relative_path,
-            profile_name,
-            profiles_to_cleanup.len()
-        );
-
-        // Clean up the file from other profiles first
-        for profile in profiles_to_cleanup {
-            if profile == profile_name {
-                continue; // Skip the source profile
-            }
-
-            info!("Cleaning up {} from profile '{}'", relative_path, profile);
-
-            // Remove from manifest
-            let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
-            if let Some(p) = manifest.profiles.iter_mut().find(|p| p.name == *profile) {
-                p.synced_files.retain(|f| f != relative_path);
-            }
-            manifest.save(repo_path)?;
-
-            // Remove file from profile directory if it exists
-            let profile_file_path = repo_path.join(profile).join(relative_path);
-            if profile_file_path.exists() {
-                if profile_file_path.is_dir() {
-                    std::fs::remove_dir_all(&profile_file_path)
-                        .context("Failed to remove directory from profile")?;
-                } else {
-                    std::fs::remove_file(&profile_file_path)
-                        .context("Failed to remove file from profile")?;
-                }
-            }
-
-            // Remove symlink tracking if it exists
-            let mut symlink_mgr = SymlinkManager::new(repo_path.clone())?;
-            symlink_mgr.remove_symlink_from_tracking(profile, relative_path)?;
-        }
-
-        // Now perform the normal move
-        Self::move_to_common(config, relative_path)
+            &config.active_profile,
+            "common",
+            profiles_to_cleanup,
+        )
+        .map(|_| ())
     }
 
-    /// Move a file from a profile to common.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Application configuration.
-    /// * `relative_path` - Path relative to home directory.
-    ///
-    /// # Returns
-    ///
-    /// Result indicating success or failure.
+    /// Move a file from the active profile to common. See [`Self::move_file`].
     pub fn move_to_common(config: &Config, relative_path: &str) -> Result<()> {
-        let repo_path = &config.repo_path;
-        let profile_name = &config.active_profile;
-
-        info!(
-            "Moving {} from profile '{}' to common",
-            relative_path, profile_name
-        );
-
-        // Load manifest
-        let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
-
-        // Check if file is in the profile
-        let profile = manifest
-            .profiles
-            .iter()
-            .find(|p| p.name == *profile_name)
-            .ok_or_else(|| anyhow::anyhow!("Profile '{profile_name}' not found"))?;
-
-        if !profile.synced_files.contains(&relative_path.to_string()) {
-            return Err(anyhow::anyhow!(
-                "File '{relative_path}' is not synced in profile '{profile_name}'"
-            ));
-        }
-
-        // Move the actual file from profile folder to common folder
-        let profile_path = repo_path.join(profile_name);
-        let common_path = repo_path.join("common");
-        let source = profile_path.join(relative_path);
-        let dest = common_path.join(relative_path);
-
-        // Ensure common directory exists
-        std::fs::create_dir_all(&common_path).context("Failed to create common directory")?;
-
-        // Create parent directories for destination
-        if let Some(parent) = dest.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-
-        // Move the file
-        if source.exists() {
-            if source.is_dir() {
-                copy_dir_all(&source, &dest)?;
-                std::fs::remove_dir_all(&source)?;
-            } else {
-                std::fs::copy(&source, &dest)?;
-                std::fs::remove_file(&source)?;
-            }
-        }
-
-        // Update manifest first
-        manifest.move_to_common(profile_name, relative_path)?;
-        manifest.save(repo_path)?;
-
-        // Update symlink to point to common folder using SymlinkManager
-        // Disable backups since we're just updating a managed symlink (not replacing user's file)
-        let mut symlink_mgr = SymlinkManager::new_with_backup(repo_path.clone(), false)?;
-        symlink_mgr.remove_symlink_from_tracking(profile_name, relative_path)?;
-        symlink_mgr.add_common_symlink(relative_path)?;
-
-        info!("Successfully moved {} to common", relative_path);
-
-        Ok(())
+        Self::move_to_common_with_cleanup(config, relative_path, &[])
     }
 
-    /// Move a file from common to the current profile.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Application configuration.
-    /// * `relative_path` - Path relative to home directory.
-    ///
-    /// # Returns
-    ///
-    /// Result indicating success or failure.
+    /// Move a file from common to the active profile. See [`Self::move_file`].
     pub fn move_from_common(config: &Config, relative_path: &str) -> Result<()> {
-        let repo_path = &config.repo_path;
-        let profile_name = &config.active_profile;
-
-        info!(
-            "Moving {} from common to profile '{}'",
-            relative_path, profile_name
-        );
-
-        // Load manifest
-        let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
-
-        // Check if file is in common
-        if !manifest.is_common_file(relative_path) {
-            return Err(anyhow::anyhow!("File '{relative_path}' is not in common"));
-        }
-
-        // Move the actual file from common folder to profile folder
-        let common_path = repo_path.join("common");
-        let profile_path = repo_path.join(profile_name);
-        let source = common_path.join(relative_path);
-        let dest = profile_path.join(relative_path);
-
-        // Create parent directories for destination
-        if let Some(parent) = dest.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-
-        // Move the file
-        if source.exists() {
-            if source.is_dir() {
-                copy_dir_all(&source, &dest)?;
-                std::fs::remove_dir_all(&source)?;
-            } else {
-                std::fs::copy(&source, &dest)?;
-                std::fs::remove_file(&source)?;
-            }
-        }
-
-        // Update manifest first
-        manifest.move_from_common(profile_name, relative_path)?;
-        manifest.save(repo_path)?;
-
-        // Update symlink to point to profile folder using SymlinkManager
-        // Disable backups since we're just updating a managed symlink (not replacing user's file)
-        let mut symlink_mgr = SymlinkManager::new_with_backup(repo_path.clone(), false)?;
-        symlink_mgr.remove_common_symlink_from_tracking(relative_path)?;
-        symlink_mgr.add_symlink_to_profile(profile_name, relative_path)?;
-
-        info!(
-            "Successfully moved {} to profile '{}'",
-            relative_path, profile_name
-        );
-
-        Ok(())
+        Self::move_file(config, relative_path, "common", &config.active_profile, &[]).map(|_| ())
     }
 
     /// Get the set of common files.

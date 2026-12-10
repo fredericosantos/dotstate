@@ -1,0 +1,259 @@
+//! Add, remove and move files in any layer, with no profile switch.
+//!
+//! Layout: common -> macos -> {macbook-pro (active), macbook-air}; `linux`
+//! is unrelated to the active chain.
+//!
+//! Run serially (env overrides): `cargo test --test files_layers -- --test-threads=1`
+
+mod common;
+
+use anyhow::Result;
+use common::TestEnv;
+use dotstate::config::Config;
+use dotstate::services::{AddFileResult, HomeChange, SiblingCopy, SyncService};
+use std::fs;
+
+fn env() -> Result<(TestEnv, Config)> {
+    let env = TestEnv::new()
+        .with_profile("macos")
+        .with_profile("macbook-pro")
+        .with_profile("macbook-air")
+        .with_profile("linux")
+        .with_activated_profile("macbook-pro")
+        .with_env_override()
+        .build()?;
+    let mut manifest = env.load_manifest()?;
+    for child in ["macbook-pro", "macbook-air"] {
+        manifest.set_inherits(child, Some("macos".to_string()))?;
+    }
+    manifest.save(&env.repo_path)?;
+    let config = env.load_config()?;
+    Ok((env, config))
+}
+
+/// Put a file into a layer's storage and manifest without touching $HOME.
+fn seed(env: &TestEnv, layer: &str, path: &str, content: &str) -> Result<()> {
+    let file = env.repo_path.join(layer).join(path);
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&file, content)?;
+    let mut manifest = env.load_manifest()?;
+    let files = manifest.layer_files_mut(layer)?;
+    files.push(path.to_string());
+    files.sort();
+    manifest.save(&env.repo_path)
+}
+
+fn listed_in(env: &TestEnv, path: &str) -> Result<Vec<String>> {
+    let m = env.load_manifest()?;
+    let mut layers: Vec<String> = m
+        .profiles
+        .iter()
+        .filter(|p| p.synced_files.iter().any(|f| f == path))
+        .map(|p| p.name.clone())
+        .collect();
+    layers.sort();
+    if m.is_common_file(path) {
+        layers.insert(0, "common".to_string());
+    }
+    Ok(layers)
+}
+
+fn stored(env: &TestEnv, layer: &str, path: &str) -> bool {
+    env.repo_path.join(layer).join(path).exists()
+}
+
+fn add(env: &TestEnv, config: &Config, path: &str, layer: &str) -> Result<()> {
+    let result = SyncService::add_file_to_layer(config, &env.home_path(path), path, layer, false)?;
+    assert!(matches!(result, AddFileResult::Success), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn add_to_ancestor_links_home_to_it() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".a", "a")?;
+    add(&env, &config, ".a", "macos")?;
+    env.assert_symlink_points_to(".a", &env.profile_file_path("macos", ".a"));
+    assert_eq!(listed_in(&env, ".a")?, ["macos"]);
+    Ok(())
+}
+
+#[test]
+fn add_to_unrelated_profile_leaves_home_alone() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".b", "b")?;
+    add(&env, &config, ".b", "linux")?;
+    env.assert_home_regular_file(".b");
+    assert!(stored(&env, "linux", ".b"));
+    assert_eq!(listed_in(&env, ".b")?, ["linux"]);
+    Ok(())
+}
+
+#[test]
+fn remove_from_ancestor_restores_regular_file() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".a", "a")?;
+    add(&env, &config, ".a", "macos")?;
+    let change = SyncService::remove_file_from_layer(&config, ".a", "macos")?;
+    assert_eq!(change, Some(HomeChange::Restored));
+    env.assert_home_regular_file(".a");
+    assert_eq!(env.home_file_content(".a").as_deref(), Some("a"));
+    assert!(!stored(&env, "macos", ".a"));
+    env.assert_file_not_tracked(".a");
+    Ok(())
+}
+
+#[test]
+fn remove_from_unrelated_profile_leaves_home_alone() -> Result<()> {
+    let (env, config) = env()?;
+    seed(&env, "linux", ".b", "b")?;
+    let change = SyncService::remove_file_from_layer(&config, ".b", "linux")?;
+    assert_eq!(change, Some(HomeChange::Unchanged));
+    assert!(!env.home_file_exists(".b"));
+    assert!(!stored(&env, "linux", ".b"));
+    assert_eq!(listed_in(&env, ".b")?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn child_copy_overrides_parent_and_removing_it_falls_back() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".c", "child")?;
+    add(&env, &config, ".c", "macbook-pro")?;
+    seed(&env, "macos", ".c", "parent")?;
+
+    // Removing the parent's copy does not touch the child's link.
+    assert_eq!(
+        SyncService::remove_file_from_layer(&config, ".c", "macos")?,
+        Some(HomeChange::Unchanged)
+    );
+    env.assert_symlink_points_to(".c", &env.profile_file_path("macbook-pro", ".c"));
+
+    // Removing the child's copy falls back to the parent's.
+    seed(&env, "macos", ".c", "parent")?;
+    assert_eq!(
+        SyncService::remove_file_from_layer(&config, ".c", "macbook-pro")?,
+        Some(HomeChange::Linked("macos".to_string()))
+    );
+    env.assert_symlink_points_to(".c", &env.profile_file_path("macos", ".c"));
+    assert_eq!(env.home_file_content(".c").as_deref(), Some("parent"));
+    Ok(())
+}
+
+#[test]
+fn move_to_ancestor_relinks_without_switch() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".zshenv.d/50-rex.zsh", "rex")?;
+    add(&env, &config, ".zshenv.d/50-rex.zsh", "macbook-pro")?;
+
+    let from = SyncService::move_source(&config, ".zshenv.d/50-rex.zsh")?;
+    let change = SyncService::move_file(&config, ".zshenv.d/50-rex.zsh", &from, "macos", &[])?;
+
+    assert_eq!(change, HomeChange::Linked("macos".to_string()));
+    env.assert_symlink_points_to(
+        ".zshenv.d/50-rex.zsh",
+        &env.profile_file_path("macos", ".zshenv.d/50-rex.zsh"),
+    );
+    assert_eq!(listed_in(&env, ".zshenv.d/50-rex.zsh")?, ["macos"]);
+    assert!(!stored(&env, "macbook-pro", ".zshenv.d/50-rex.zsh"));
+    assert_eq!(
+        env.home_file_content(".zshenv.d/50-rex.zsh").as_deref(),
+        Some("rex")
+    );
+    env.assert_active_profile("macbook-pro");
+    Ok(())
+}
+
+#[test]
+fn move_to_unrelated_profile_restores_home() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".d", "d")?;
+    add(&env, &config, ".d", "macbook-pro")?;
+    let change = SyncService::move_file(&config, ".d", "macbook-pro", "linux", &[])?;
+    assert_eq!(change, HomeChange::Restored);
+    env.assert_home_regular_file(".d");
+    assert!(stored(&env, "linux", ".d"));
+    assert_eq!(listed_in(&env, ".d")?, ["linux"]);
+    env.assert_file_not_tracked(".d");
+    Ok(())
+}
+
+#[test]
+fn move_to_and_from_common() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".e", "e")?;
+    add(&env, &config, ".e", "macos")?;
+
+    SyncService::move_file(&config, ".e", "macos", "common", &[])?;
+    env.assert_symlink_points_to(".e", &env.common_path().join(".e"));
+    assert_eq!(listed_in(&env, ".e")?, ["common"]);
+
+    SyncService::move_file(&config, ".e", "common", "macbook-pro", &[])?;
+    env.assert_symlink_points_to(".e", &env.profile_file_path("macbook-pro", ".e"));
+    assert_eq!(listed_in(&env, ".e")?, ["macbook-pro"]);
+    Ok(())
+}
+
+#[test]
+fn move_rejects_destination_that_already_has_the_file() -> Result<()> {
+    let (env, config) = env()?;
+    seed(&env, "macos", ".f", "1")?;
+    seed(&env, "linux", ".f", "2")?;
+    assert!(SyncService::move_file(&config, ".f", "linux", "macos", &[]).is_err());
+    assert_eq!(listed_in(&env, ".f")?, ["linux", "macos"]);
+    Ok(())
+}
+
+#[test]
+fn move_into_parent_reports_and_dedupes_sibling_copy() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".g", "same")?;
+    add(&env, &config, ".g", "macbook-pro")?;
+    seed(&env, "macbook-air", ".g", "same")?;
+    seed(&env, "linux", ".g", "unrelated")?; // linux does not inherit macos
+
+    // Two layers track it; the active profile's copy is the default source.
+    assert_eq!(SyncService::move_source(&config, ".g")?, "macbook-pro");
+
+    let siblings = SyncService::sibling_copies(&env.repo_path, ".g", "macbook-pro", "macos")?;
+    assert_eq!(
+        siblings,
+        [SiblingCopy {
+            profile: "macbook-air".to_string(),
+            same_content: true
+        }]
+    );
+
+    // Without dedupe the sibling's copy stays.
+    SyncService::move_file(&config, ".g", "macbook-pro", "macos", &[])?;
+    assert_eq!(listed_in(&env, ".g")?, ["linux", "macbook-air", "macos"]);
+
+    // With dedupe it goes.
+    SyncService::move_file(&config, ".g", "macos", "macbook-pro", &[])?;
+    SyncService::move_file(
+        &config,
+        ".g",
+        "macbook-pro",
+        "macos",
+        &["macbook-air".to_string()],
+    )?;
+    assert_eq!(listed_in(&env, ".g")?, ["linux", "macos"]);
+    assert!(!stored(&env, "macbook-air", ".g"));
+    Ok(())
+}
+
+#[test]
+fn sibling_with_different_content_is_reported_as_different() -> Result<()> {
+    let (env, _config) = env()?;
+    seed(&env, "macbook-pro", ".h", "mine")?;
+    seed(&env, "macbook-air", ".h", "theirs")?;
+    let siblings = SyncService::sibling_copies(&env.repo_path, ".h", "macbook-pro", "common")?;
+    assert_eq!(
+        siblings,
+        [SiblingCopy {
+            profile: "macbook-air".to_string(),
+            same_content: false
+        }]
+    );
+    Ok(())
+}

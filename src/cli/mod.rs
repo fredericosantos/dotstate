@@ -71,6 +71,9 @@ pub enum Commands {
     Add {
         /// Path to the file to add
         path: PathBuf,
+        /// Target profile (defaults to active profile). Any profile works, no switch needed
+        #[arg(short, long, conflicts_with = "common")]
+        profile: Option<String>,
         /// Add as a common file (shared across all profiles)
         #[arg(long)]
         common: bool,
@@ -82,9 +85,31 @@ pub enum Commands {
     Remove {
         /// Path to the file to remove (relative to home directory, e.g., ".zshrc")
         path: String,
+        /// Target profile (defaults to active profile). Any profile works, no switch needed
+        #[arg(short, long, conflicts_with = "common")]
+        profile: Option<String>,
         /// Remove from common files (shared across all profiles)
         #[arg(long)]
         common: bool,
+        /// Skip confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Move a file between profiles and common, keeping its content
+    Move {
+        /// Path to the file (relative to home directory, e.g., ".zshenv.d/50-rex.zsh")
+        path: String,
+        /// Destination: a profile name or "common"
+        #[arg(long)]
+        to: String,
+        /// Source: a profile name or "common". Needed only when the file is in
+        /// more than one layer and the active profile does not use one of them
+        #[arg(long)]
+        from: Option<String>,
+        /// Also remove copies with the same content from profiles that would
+        /// inherit the file from the destination
+        #[arg(long)]
+        dedupe_siblings: bool,
         /// Skip confirmation prompt
         #[arg(short, long)]
         yes: bool,
@@ -163,8 +188,25 @@ impl Cli {
         match self.command {
             Some(Commands::Sync { message }) => sync::execute(message),
             Some(Commands::List { verbose }) => files::cmd_list(verbose),
-            Some(Commands::Add { path, common, yes }) => files::cmd_add(path, common, yes),
-            Some(Commands::Remove { path, common, yes }) => files::cmd_remove(path, common, yes),
+            Some(Commands::Add {
+                path,
+                profile,
+                common,
+                yes,
+            }) => files::cmd_add(path, profile, common, yes),
+            Some(Commands::Remove {
+                path,
+                profile,
+                common,
+                yes,
+            }) => files::cmd_remove(path, profile, common, yes),
+            Some(Commands::Move {
+                path,
+                to,
+                from,
+                dedupe_siblings,
+                yes,
+            }) => files::cmd_move(&path, &to, from, dedupe_siblings, yes),
             Some(Commands::Activate) => profiles::cmd_activate(),
             Some(Commands::Deactivate) => profiles::cmd_deactivate(),
             Some(Commands::Profile { command }) => profiles::execute(command.unwrap_or_default()),

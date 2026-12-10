@@ -44,4 +44,4 @@ pub use package_service::{
 };
 pub use profile_service::ProfileService;
 pub use storage_setup_service::{StepHandle, StepResult, StorageSetupService};
-pub use sync_service::{AddFileResult, RemoveFileResult, SyncService};
+pub use sync_service::{AddFileResult, HomeChange, RemoveFileResult, SiblingCopy, SyncService};
