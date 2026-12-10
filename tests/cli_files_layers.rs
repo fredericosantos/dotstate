@@ -113,3 +113,21 @@ fn unknown_profile_is_rejected() -> Result<()> {
     assert!(out.contains("Profile 'nope' not found"), "{out}");
     Ok(())
 }
+
+#[test]
+fn remove_never_reports_success_for_a_restore_that_cannot_happen() -> Result<()> {
+    let env = env()?;
+    let file = ".tst1/a.txt";
+    std::fs::create_dir_all(env.home_path(".tst1"))?;
+    std::fs::write(env.home_path(file), "hi")?;
+    let (ok, out) = run(&env, &["add", file, "--common", "--yes"]);
+    assert!(ok, "{out}");
+    std::fs::remove_dir_all(env.home_path(".tst1"))?;
+    std::os::unix::fs::symlink(env.common_path().join(".tst1"), env.home_path(".tst1"))?;
+
+    let (ok, out) = run(&env, &["remove", file, "--common", "--yes"]);
+    assert!(!ok, "{out}");
+    assert!(!out.contains("✅"), "{out}");
+    assert_eq!(std::fs::read_to_string(env.common_path().join(file))?, "hi");
+    Ok(())
+}
