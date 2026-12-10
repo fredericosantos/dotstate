@@ -44,6 +44,23 @@ pub struct ActivationObstacle {
     pub reason: String,
 }
 
+/// One line per obstacle, for error messages.
+#[must_use]
+pub fn format_obstacles(obstacles: &[ActivationObstacle]) -> String {
+    obstacles
+        .iter()
+        .map(|o| {
+            format!(
+                "  {} {} (needed for {})",
+                o.blocker.display(),
+                o.reason,
+                o.target.display()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Report of a profile switch operation
 #[derive(Debug)]
 pub struct SwitchReport {
@@ -246,6 +263,18 @@ impl SymlinkManager {
             profile_name,
             resolved_files.len()
         );
+
+        // Refuse before any change: a blocked link would otherwise fail part-way
+        // and leave the home directory half-activated.
+        let obstacles = self.find_activation_obstacles_with_home(resolved_files, home_dir);
+        if !obstacles.is_empty() {
+            anyhow::bail!(
+                "Cannot activate '{profile_name}': {} path(s) would block the links. \
+                 Nothing was changed. Remove or fix these, then retry:\n{}",
+                obstacles.len(),
+                format_obstacles(&obstacles)
+            );
+        }
 
         // Create backup session if backups are enabled
         if self.backup_enabled {
@@ -1837,11 +1866,25 @@ mod tests {
             relative_path: ".agents/skill/SKILL.md".to_string(),
             source_profile: "common".to_string(),
         }];
-        let ops = manager
+        let err = manager
             .activate_resolved_with_home("p", &resolved, &home)
-            .unwrap();
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("symlink into the dotfiles repo"),
+            "{err}"
+        );
 
-        assert!(matches!(ops[0].status, OperationStatus::Failed(_)));
+        // The per-link guard in create_symlink catches the same case on paths
+        // that skip the activation check (ensure_*, add).
+        let op = manager
+            .create_symlink(
+                &stored_dir.join("SKILL.md"),
+                &home.join(".agents/skill/SKILL.md"),
+                ".agents/skill/SKILL.md",
+            )
+            .unwrap();
+        assert!(matches!(op.status, OperationStatus::Failed(_)));
+
         let stored = stored_dir.join("SKILL.md");
         assert!(!stored.symlink_metadata().unwrap().is_symlink());
         assert_eq!(fs::read(&stored).unwrap(), b"content");

@@ -246,18 +246,7 @@ impl ProfileService {
         // links are removed there is no clean way back.
         let obstacles = symlink_mgr.find_activation_obstacles(&resolved_files);
         if !obstacles.is_empty() {
-            let list = obstacles
-                .iter()
-                .map(|o| {
-                    format!(
-                        "  {} {} (needed for {})",
-                        o.blocker.display(),
-                        o.reason,
-                        o.target.display()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            let list = crate::utils::symlink_manager::format_obstacles(&obstacles);
             return Err(anyhow::anyhow!(
                 "Cannot switch to '{target_profile_name}': {} path(s) would block the new links. \
                  Nothing was changed. Remove or fix these, then retry:\n{list}",
