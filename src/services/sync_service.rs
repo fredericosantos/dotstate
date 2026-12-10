@@ -137,13 +137,37 @@ impl SyncService {
             return Ok(AddFileResult::AlreadySynced);
         }
 
+        // Files of this layer inside a folder being added become part of the
+        // folder: the folder entry replaces their own entries.
+        let folder_prefix = format!("{relative_path}/");
+        let absorbed: Vec<String> = previously_synced
+            .iter()
+            .filter(|f| f.starts_with(&folder_prefix))
+            .cloned()
+            .collect();
+        let others: HashSet<String> = previously_synced
+            .iter()
+            .filter(|f| !absorbed.contains(f))
+            .cloned()
+            .collect();
+
+        let nested: Vec<String> = manifest
+            .nested_entries(relative_path)
+            .into_iter()
+            .filter(|(l, f)| !(l == layer && absorbed.contains(f)))
+            .map(|(l, f)| format!("{f} (in {l})"))
+            .collect();
+        if !nested.is_empty() {
+            return Ok(AddFileResult::ValidationFailed(format!(
+                "Cannot add {relative_path} to '{layer}': it overlaps {}. A file inside a \
+                 linked folder cannot have its own link. Remove one of them first",
+                nested.join(", ")
+            )));
+        }
+
         // VALIDATE BEFORE ANY OPERATIONS - prevent data loss
-        let validation = sync_validation::validate_before_sync(
-            relative_path,
-            full_path,
-            &previously_synced,
-            repo_path,
-        );
+        let validation =
+            sync_validation::validate_before_sync(relative_path, full_path, &others, repo_path);
         if !validation.is_safe {
             let error_msg = validation
                 .error_message
@@ -155,6 +179,16 @@ impl SyncService {
         let file_manager = FileManager::new()?;
         let target_path = get_home_dir().join(relative_path);
         let repo_file_path = repo_path.join(layer).join(relative_path);
+
+        // A path under a home folder that links into the repo is already a
+        // stored file: copying it "into" the repo would delete it.
+        if let Some(link) = crate::utils::linked_into_repo(&target_path, repo_path) {
+            return Ok(AddFileResult::ValidationFailed(format!(
+                "{} links into the dotfiles repo, so ~/{relative_path} is already a stored file. \
+                 Track the folder instead, or replace the link with a real folder first",
+                link.display()
+            )));
+        }
 
         // A home path that is itself a symlink contributes the file it points to.
         let source_path = if file_manager.is_symlink(full_path) {
@@ -179,19 +213,55 @@ impl SyncService {
 
         info!("Adding {} to layer '{}'", relative_path, layer);
 
-        if let Some(parent) = repo_file_path.parent() {
-            std::fs::create_dir_all(parent).context("Failed to create repo directory")?;
+        // The home path may already be a link to this exact stored copy (made
+        // by hand): then there is nothing to copy, only the entry to record.
+        let already_stored = match (
+            std::fs::canonicalize(&source_path),
+            std::fs::canonicalize(&repo_file_path),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !already_stored {
+            // Absorbed files are links into the stored folder that is about to
+            // be replaced: put real copies in their place before copying.
+            for child in &absorbed {
+                let home_child = get_home_dir().join(child);
+                let stored_child = repo_path.join(layer).join(child);
+                if home_child.symlink_metadata().is_ok_and(|m| m.is_symlink())
+                    && stored_child.exists()
+                {
+                    std::fs::remove_file(&home_child).context("Failed to remove symlink")?;
+                    copy_content(&stored_child, &home_child)?;
+                }
+            }
+            if let Some(parent) = repo_file_path.parent() {
+                std::fs::create_dir_all(parent).context("Failed to create repo directory")?;
+            }
+            // Copy to repo FIRST (before the home path is replaced by a link).
+            file_manager
+                .copy_to_repo(&source_path, &repo_file_path)
+                .context("Failed to copy file to repo")?;
         }
-        // Copy to repo FIRST (before the home path is replaced by a link).
-        file_manager
-            .copy_to_repo(&source_path, &repo_file_path)
-            .context("Failed to copy file to repo")?;
 
         let before = Self::winning_layer(config, &manifest, relative_path)?;
         let files = manifest.layer_files_mut(layer)?;
+        files.retain(|f| !absorbed.contains(f));
         files.push(relative_path.to_string());
         files.sort();
         manifest.save(repo_path)?;
+        if !absorbed.is_empty() {
+            info!(
+                "Folder {} replaces {} file entries in '{}'",
+                relative_path,
+                absorbed.len(),
+                layer
+            );
+            let mut symlink_mgr = SymlinkManager::new(repo_path.clone())?;
+            for child in &absorbed {
+                symlink_mgr.remove_symlink_from_tracking(layer, child)?;
+            }
+        }
 
         // Adding never removes the winning copy, so there is nothing to restore.
         Self::reconcile_home(
@@ -279,6 +349,19 @@ impl SyncService {
         if manifest.layer_files(to)?.iter().any(|f| f == relative_path) {
             anyhow::bail!(
                 "'{relative_path}' is already tracked in '{to}'. Remove one of the two copies first"
+            );
+        }
+
+        let nested = manifest.nested_entries(relative_path);
+        if !nested.is_empty() {
+            let list: Vec<String> = nested
+                .iter()
+                .map(|(l, f)| format!("{f} (in {l})"))
+                .collect();
+            anyhow::bail!(
+                "Cannot move {relative_path}: it overlaps {}. A file inside a linked folder \
+                 cannot have its own link. Remove one of them first",
+                list.join(", ")
             );
         }
 
@@ -468,22 +551,14 @@ impl SyncService {
             .parent()
             .context("Home path has no parent directory")?;
 
-        // Check the nearest existing ancestor: a missing parent is created
-        // below, and it must not be created inside the repo.
-        let repo_real = std::fs::canonicalize(&config.repo_path)
-            .context("Failed to resolve the repository path")?;
-        let existing = parent
-            .ancestors()
-            .find(|a| a.exists())
-            .context("No existing ancestor of the home path")?;
-        let existing_real = std::fs::canonicalize(existing)
-            .with_context(|| format!("Failed to resolve {existing:?}"))?;
-        if existing_real.starts_with(&repo_real) {
+        // A missing parent is created below, and it must not be created inside
+        // the repo either: the helper checks the nearest existing ancestor.
+        if let Some(link) = crate::utils::linked_into_repo(&target, &config.repo_path) {
             anyhow::bail!(
                 "Cannot restore ~/{relative_path}: {} links into the dotfiles repo, so the home \
                  path is the stored copy itself. Nothing was changed. Replace that link with a \
                  real directory, or track the directory instead of the file",
-                existing.display()
+                link.display()
             );
         }
         if content.symlink_metadata().is_err() {

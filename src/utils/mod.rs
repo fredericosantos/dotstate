@@ -31,7 +31,7 @@ pub use move_to_common_validation::{
 };
 pub use path::{
     expand_path, get_config_dir, get_config_path, get_home_dir, get_repository_path, is_git_repo,
-    is_safe_to_add,
+    is_safe_to_add, linked_into_repo,
 };
 pub use profile_manifest::{ProfileInfo, ProfileManifest, ResolvedFile};
 pub use profile_tree::{

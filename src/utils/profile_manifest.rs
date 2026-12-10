@@ -732,6 +732,29 @@ impl ProfileManifest {
             .ok_or_else(|| anyhow::anyhow!("Profile '{layer}' not found in manifest"))
     }
 
+    /// Entries in any layer that are a folder containing `relative_path`, or
+    /// a path inside it, as `(layer, entry)`. A link inside a linked folder
+    /// would be a stored file itself, so these cannot coexist with it.
+    #[must_use]
+    pub fn nested_entries(&self, relative_path: &str) -> Vec<(String, String)> {
+        let path = std::path::Path::new(relative_path);
+        let layers = std::iter::once(("common", &self.common.synced_files)).chain(
+            self.profiles
+                .iter()
+                .map(|p| (p.name.as_str(), &p.synced_files)),
+        );
+        let mut nested = Vec::new();
+        for (layer, files) in layers {
+            for f in files {
+                let entry = std::path::Path::new(f);
+                if entry != path && (entry.starts_with(path) || path.starts_with(entry)) {
+                    nested.push((layer.to_string(), f.clone()));
+                }
+            }
+        }
+        nested
+    }
+
     /// Mutable file list of a layer: `"common"` or a profile name.
     pub fn layer_files_mut(&mut self, layer: &str) -> Result<&mut Vec<String>> {
         if layer == "common" {

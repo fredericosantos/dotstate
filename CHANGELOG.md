@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Files**: `add` no longer deletes a file that is inside a home folder linking into the dotfiles repo (that file is already the stored copy). It refuses and says to track the folder. `add` of a folder that already links to its stored copy now records it without copying.
+- **Files**: Adding a folder now replaces the entries of files inside it that the same layer tracks, instead of refusing. Their links become real files first, so nothing is lost when the folder is stored.
+- **Files**: A folder and a file inside it can no longer be tracked in different layers (`add` and `move` refuse). A file inside a linked folder cannot have its own link.
+- **Symlinks**: Linking a folder drops the tracking entries of files inside it, so a manifest change from file to folder that arrives by `sync` leaves no stale entry. `sync` also tracks a correct link that was made by hand, instead of reporting it as not tracked.
+- **Doctor**: The "expected files" check now covers inherited files too, not only the active profile's own and common files.
+- **Doctor**: Files that cannot be linked because a home folder links into the dotfiles repo get their own error naming that folder and the fix, instead of "expected files not tracked" with a "Re-activate profile" fix that cannot work.
 - **Files**: `remove` (and `move` out of the active chain) no longer deletes the stored copy when the home path cannot get a real copy back. The restore now runs first: a missing home folder is recreated, and if a home folder links into the dotfiles repo, or the restored copy does not match, the command fails and changes nothing. Before, it deleted the stored file and reported a successful restore.
 - **Symlinks**: Activation (and `doctor --fix`) no longer replaces a tracked file whose parent directory is itself a link into the dotfiles repo. That file is the stored copy, so replacing it deleted the stored content and left a link to itself. The link now fails with a message to track the directory instead.
 - **Profiles**: `dotstate activate` and `doctor --fix` now check every link before changing anything, like a profile switch does. If a path blocks a link (a parent that is a file, a dangling link, or a link into the dotfiles repo), activation stops with the list and changes nothing, instead of stopping part-way.
