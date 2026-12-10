@@ -646,6 +646,30 @@ impl SymlinkManager {
 
         debug!("Source exists: {:?}", source);
 
+        // A parent directory that links into the repo makes the target a stored
+        // file itself: replacing it would delete the stored copy and leave a
+        // link pointing at itself.
+        if let (Some(parent), Ok(repo_real)) = (target.parent(), fs::canonicalize(&self.repo_path))
+        {
+            if fs::canonicalize(parent).is_ok_and(|p| p.starts_with(&repo_real)) {
+                warn!(
+                    "Refusing to link {:?}: its parent directory links into the repo",
+                    target
+                );
+                return Ok(SymlinkOperation {
+                    source: source.to_path_buf(),
+                    target: target.to_path_buf(),
+                    backup: None,
+                    status: OperationStatus::Failed(format!(
+                        "{} is inside a directory that links into the dotfiles repo; \
+                         track the directory instead of the file",
+                        parent.display()
+                    )),
+                    timestamp,
+                });
+            }
+        }
+
         let mut backup_path = None;
 
         // Handle existing target (file, directory, or symlink)
@@ -1796,6 +1820,32 @@ mod tests {
 
         // Cleanup: remove the symlink created in the home directory
         let _ = fs::remove_file(&symlink_target);
+    }
+
+    #[test]
+    fn test_activate_never_replaces_a_stored_file_reached_through_a_linked_parent() {
+        let (temp_dir, mut manager) = setup_test_env();
+        let home = temp_dir.path().join("home");
+        let stored_dir = temp_dir.path().join("dotstate/common/.agents/skill");
+        fs::create_dir_all(&stored_dir).unwrap();
+        fs::write(stored_dir.join("SKILL.md"), b"content").unwrap();
+        // ~/.agents/skill links into the repo, so ~/.agents/skill/SKILL.md IS the stored file.
+        fs::create_dir_all(home.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(&stored_dir, home.join(".agents/skill")).unwrap();
+
+        let resolved = vec![crate::utils::profile_manifest::ResolvedFile {
+            relative_path: ".agents/skill/SKILL.md".to_string(),
+            source_profile: "common".to_string(),
+        }];
+        let ops = manager
+            .activate_resolved_with_home("p", &resolved, &home)
+            .unwrap();
+
+        assert!(matches!(ops[0].status, OperationStatus::Failed(_)));
+        let stored = stored_dir.join("SKILL.md");
+        assert!(!stored.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(fs::read(&stored).unwrap(), b"content");
+        assert!(manager.tracking.symlinks.is_empty());
     }
 
     fn resolved(path: &str) -> Vec<crate::utils::profile_manifest::ResolvedFile> {
