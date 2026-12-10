@@ -68,13 +68,25 @@ Start with `dotstate doctor` when anything looks wrong. It checks the config, th
 ### Track and untrack files
 
 ```bash
-dotstate add ~/.zshrc --yes               # track in the active profile
-dotstate add ~/.gitconfig --common --yes  # track as a common file
-dotstate remove .zshrc --yes              # stop tracking, restore the real file
+dotstate add ~/.zshrc --yes                       # track in the active profile
+dotstate add ~/.zshrc --profile macos --yes       # track in any profile, no switch
+dotstate add ~/.gitconfig --common --yes          # track as a common file
+dotstate remove .zshrc --yes                      # stop tracking in the active profile
+dotstate remove .zshrc --profile macbook-air --yes
 dotstate remove .gitconfig --common --yes
+dotstate move .zshrc --to macos --yes             # move between layers, content kept
+dotstate move .zshrc --to common --from work --yes
 ```
 
-`add` moves the file (or directory) into the storage repo and leaves a symlink behind. `remove` takes the path relative to the home directory and puts a real file back. Without `--yes`, both commands wait for a `[y/N]` answer on stdin.
+`add` copies the file (or directory) into the storage repo. `remove` takes the path relative to the home directory and deletes the stored copy. `move` moves the stored copy and its manifest entry from one layer (a profile or `common`) to another in one step; the content never goes back through the home directory. `--profile` targets any profile in the manifest, active or not, and cannot be combined with `--common`. Without `--yes`, all three wait for a `[y/N]` answer on stdin.
+
+After each of them the home path follows layer priority for the active profile:
+
+- If the file is in the active chain (the active profile, an ancestor, or common), the home path links to the copy in the layer that wins. A child's own copy still overrides its parent's.
+- If a change takes the winning copy away and another layer in the chain has one, the link falls back to it. If none has one, the real file is put back.
+- A change to a layer outside the active chain changes storage and the manifest only.
+
+`move` takes the source layer from `--from`. Without it, it uses the only layer that tracks the file, or else the layer the active profile links it from. When the destination is a parent (or `common`) and another profile that inherits it has its own copy, `move` reports that copy and keeps it. Pass `--dedupe-siblings` to delete those copies when their content is identical; different copies are always kept, because they are real overrides.
 
 Before adding a file, consider:
 
@@ -140,7 +152,7 @@ dotstate upgrade --check  # report whether a newer version exists
 
 **A config stopped loading.** Run `dotstate doctor`. If it reports a symlink pointing to a missing storage file, look for the original in `~/.dotstate-backups/`, show the user what you found, and restore it only with their approval.
 
-**Move a file between a profile and common.** This is TUI-only today. Alternatively, run `dotstate remove <path> --yes` followed by `dotstate add <path> --common --yes`.
+**Move a file between layers.** `dotstate move <path> --to <profile|common> --yes`, then `dotstate sync`. For example, to share a file that two machines track separately through their parent: `dotstate move <path> --to macos --dedupe-siblings --yes` on one of them.
 
 ## Rules
 

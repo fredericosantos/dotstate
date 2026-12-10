@@ -196,7 +196,7 @@ pub fn validate_move_to_common(
 ///
 /// Returns true if files have identical content, false otherwise.
 /// Handles both regular files and directories (for directories, checks if they're identical).
-fn files_have_same_content(path1: &Path, path2: &Path) -> Result<bool> {
+pub(crate) fn files_have_same_content(path1: &Path, path2: &Path) -> Result<bool> {
     let meta1 = fs::metadata(path1).context("Failed to read source file metadata")?;
     let meta2 = fs::metadata(path2).context("Failed to read target file metadata")?;
 

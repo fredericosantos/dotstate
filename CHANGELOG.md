@@ -7,15 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **CLI**: `dotstate add` and `dotstate remove` take `--profile <name>` and act on any profile, active or not, with no profile switch. `--profile` and `--common` cannot be combined.
+- **CLI**: New `dotstate move <path> --to <profile|common>` moves a file and its manifest entry between layers in one step, keeping its content. `--from` picks the source when needed. Copies in other profiles that would inherit the destination are reported; `--dedupe-siblings` deletes the identical ones.
+
 ### Changed
 
 - **Packages**: A profile's package list now includes the `[common]` packages as the lowest layer, like common files. `packages list`, `check` and `install` for a profile (for example `packages install --profile macbook-pro`) cover common, every ancestor and the profile itself. `--common` still selects the common list alone.
 - **Profiles**: The profile list is now a tree. Each profile is nested under the profile it inherits from, to any depth, and `common` is not a row because it applies everywhere. The inheritance arrow and the cursor glyph are gone; the leading column shows the active profile and the selected row keeps its highlight colours. Each row shows its total and own file counts.
 - **Profiles**: The details pane groups files by the layer that provides them: `common`, then each ancestor from the root down, then `own`, with a count per layer. It scrolls with the page keys and the mouse wheel instead of stopping at ten files.
 - **Manage files**: Files inherited from ancestor profiles are listed in a read-only section per ancestor, between the common files and the profile's own files. Changing one shows which profile provides it.
+- **Files**: After add, remove and move, the home path follows layer priority for the active profile. Removing a profile's copy now links to an inherited or common copy when one exists, instead of restoring a regular file. The TUI's move to and from common uses the same implementation as `dotstate move`.
 
 ### Fixed
 
+- **CLI**: `dotstate add` with a path outside the home directory now fails. It used to copy the file onto itself. A relative path under a symlinked directory (for example `/var` on macOS) now resolves correctly.
 - **Symlinks**: A common file overridden by a profile layer is no longer linked back to `common` after `sync` pulls, and each target now has one tracking entry with the most specific source. Before, `doctor` reported "symlinks point to wrong targets" for these files and `doctor --fix` could not clear it.
 
 ---

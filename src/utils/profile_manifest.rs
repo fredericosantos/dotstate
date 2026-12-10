@@ -435,7 +435,6 @@ impl ProfileManifest {
     }
 
     /// Check if a profile exists in the manifest
-    #[allow(dead_code)] // Kept for potential future use in CLI or programmatic access
     #[must_use]
     pub fn has_profile(&self, name: &str) -> bool {
         self.profiles.iter().any(|p| p.name == name)
@@ -721,43 +720,28 @@ impl ProfileManifest {
         }
     }
 
-    /// Move a file from a profile to common
-    pub fn move_to_common(&mut self, profile_name: &str, relative_path: &str) -> Result<()> {
-        // Remove from profile
-        if let Some(profile) = self.profiles.iter_mut().find(|p| p.name == profile_name) {
-            profile.synced_files.retain(|f| f != relative_path);
-        } else {
-            return Err(anyhow::anyhow!(
-                "Profile '{profile_name}' not found in manifest"
-            ));
+    /// The file list of a layer: `"common"` or a profile name.
+    pub fn layer_files(&self, layer: &str) -> Result<&Vec<String>> {
+        if layer == "common" {
+            return Ok(&self.common.synced_files);
         }
-
-        // Add to common
-        self.add_common_file(relative_path);
-        Ok(())
+        self.profiles
+            .iter()
+            .find(|p| p.name == layer)
+            .map(|p| &p.synced_files)
+            .ok_or_else(|| anyhow::anyhow!("Profile '{layer}' not found in manifest"))
     }
 
-    /// Move a file from common to a profile
-    pub fn move_from_common(&mut self, profile_name: &str, relative_path: &str) -> Result<()> {
-        // Remove from common
-        if !self.remove_common_file(relative_path) {
-            return Err(anyhow::anyhow!(
-                "File '{relative_path}' not found in common section"
-            ));
+    /// Mutable file list of a layer: `"common"` or a profile name.
+    pub fn layer_files_mut(&mut self, layer: &str) -> Result<&mut Vec<String>> {
+        if layer == "common" {
+            return Ok(&mut self.common.synced_files);
         }
-
-        // Add to profile
-        if let Some(profile) = self.profiles.iter_mut().find(|p| p.name == profile_name) {
-            if !profile.synced_files.contains(&relative_path.to_string()) {
-                profile.synced_files.push(relative_path.to_string());
-                profile.synced_files.sort();
-            }
-            Ok(())
-        } else {
-            Err(anyhow::anyhow!(
-                "Profile '{profile_name}' not found in manifest"
-            ))
-        }
+        self.profiles
+            .iter_mut()
+            .find(|p| p.name == layer)
+            .map(|p| &mut p.synced_files)
+            .ok_or_else(|| anyhow::anyhow!("Profile '{layer}' not found in manifest"))
     }
 
     // ==================== Common Package Methods ====================
@@ -936,42 +920,6 @@ mod tests {
 
         // Remove non-existent should return false
         assert!(!manifest.remove_common_file(".nonexistent"));
-    }
-
-    #[test]
-    fn test_move_to_common() {
-        let mut manifest = ProfileManifest::default();
-        manifest.add_profile("work".to_string(), None);
-
-        // Add file to profile
-        manifest
-            .update_synced_files("work", vec![".zshrc".to_string()])
-            .unwrap();
-
-        // Move to common
-        manifest.move_to_common("work", ".zshrc").unwrap();
-
-        // Verify file is in common and not in profile
-        assert!(manifest.is_common_file(".zshrc"));
-        let profile = manifest.profiles.iter().find(|p| p.name == "work").unwrap();
-        assert!(!profile.synced_files.contains(&".zshrc".to_string()));
-    }
-
-    #[test]
-    fn test_move_from_common() {
-        let mut manifest = ProfileManifest::default();
-        manifest.add_profile("work".to_string(), None);
-
-        // Add file to common
-        manifest.add_common_file(".gitconfig");
-
-        // Move to profile
-        manifest.move_from_common("work", ".gitconfig").unwrap();
-
-        // Verify file is in profile and not in common
-        assert!(!manifest.is_common_file(".gitconfig"));
-        let profile = manifest.profiles.iter().find(|p| p.name == "work").unwrap();
-        assert!(profile.synced_files.contains(&".gitconfig".to_string()));
     }
 
     #[test]

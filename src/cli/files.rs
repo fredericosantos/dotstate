@@ -1,9 +1,10 @@
-//! File management commands: list, add, remove.
+//! File management commands: list, add, remove, move.
 
+use super::common::{print_error, print_warning, prompt_confirm, CliContext};
 use crate::config::Config;
-use crate::services::{AddFileResult, RemoveFileResult, SyncService};
+use crate::services::{AddFileResult, HomeChange, SyncService};
+use crate::utils::get_home_dir;
 use anyhow::{Context, Result};
-use std::io::{self, Write};
 use std::path::PathBuf;
 use tracing::info;
 
@@ -165,13 +166,50 @@ fn print_file_info(
     }
 }
 
-/// Execute the add command.
-pub fn cmd_add(path: PathBuf, common: bool, yes: bool) -> Result<()> {
-    let config_path = crate::utils::get_config_path();
-    let config = Config::load_or_create(&config_path).context("Failed to load configuration")?;
+/// The layer a file command acts on: `"common"`, `--profile`, or the active
+/// profile. Exits with the `packages --profile` error for an unknown profile.
+fn target_layer(ctx: &CliContext, profile: Option<&str>, common: bool) -> String {
+    if common {
+        return "common".to_string();
+    }
+    let name = ctx.resolve_profile(profile);
+    check_layer(ctx, &name);
+    name
+}
 
-    // Resolve path relative to home directory
-    let home = dirs::home_dir().context("Failed to get home directory")?;
+/// Exit with an error unless `layer` is `"common"` or a profile in the manifest.
+fn check_layer(ctx: &CliContext, layer: &str) {
+    if layer != "common" && !ctx.profile_exists(layer) {
+        print_error(&format!("Profile '{layer}' not found"));
+        std::process::exit(1);
+    }
+}
+
+fn layer_label(layer: &str) -> String {
+    if layer == "common" {
+        "common files".to_string()
+    } else {
+        format!("profile '{layer}'")
+    }
+}
+
+/// Describe what happened to the home path.
+fn home_note(relative_path: &str, change: &HomeChange) -> String {
+    match change {
+        HomeChange::Unchanged => format!("~/{relative_path} is unchanged"),
+        HomeChange::Linked(layer) => format!("~/{relative_path} now links to {layer}"),
+        HomeChange::Restored => {
+            format!("~/{relative_path} is no longer managed and was restored as a regular file")
+        }
+    }
+}
+
+/// Execute the add command.
+pub fn cmd_add(path: PathBuf, profile: Option<String>, common: bool, yes: bool) -> Result<()> {
+    let ctx = CliContext::load()?;
+    let layer = target_layer(&ctx, profile.as_deref(), common);
+    let config = &ctx.config;
+    let home = get_home_dir();
 
     let resolved_path = if path.is_absolute() {
         path
@@ -184,78 +222,61 @@ pub fn cmd_add(path: PathBuf, common: bool, yes: bool) -> Result<()> {
         std::process::exit(1);
     }
 
-    // Get relative path from home
-    let relative_path = resolved_path
+    // Compare canonical forms too: a relative path resolves through the real
+    // current dir (e.g. /private/var on macOS) while $HOME may name a symlink.
+    let canonical_home = home.canonicalize().unwrap_or_else(|_| home.clone());
+    let Some(relative) = resolved_path
         .strip_prefix(&home)
-        .map_or_else(|_| resolved_path.clone(), std::path::Path::to_path_buf);
-    let relative_str = relative_path.to_string_lossy().to_string();
+        .or_else(|_| resolved_path.strip_prefix(&canonical_home))
+        .ok()
+        .map(std::path::Path::to_path_buf)
+    else {
+        eprintln!(
+            "❌ {} is not inside your home directory",
+            resolved_path.display()
+        );
+        std::process::exit(1);
+    };
+    let relative_str = relative.to_string_lossy().to_string();
 
-    // Show confirmation prompt unless --yes was passed
     if !yes {
-        let destination = if common { "common files" } else { "profile" };
         println!(
-            "⚠️  Warning: This will move the following path to {destination} and replace it with a symlink:"
+            "⚠️  Warning: This will copy the following path to {} and, if that copy is the one this machine uses, replace it with a symlink:",
+            layer_label(&layer)
         );
         println!("   {}", resolved_path.display());
         if common {
             println!("\n   This file will be shared across ALL profiles.");
         }
-        println!("\n   Make sure you know what you are doing.");
-        print!("   Continue? [y/N]: ");
-        io::stdout().flush().context("Failed to flush stdout")?;
-
-        let mut input = String::new();
-        io::stdin()
-            .read_line(&mut input)
-            .context("Failed to read input")?;
-
-        let trimmed = input.trim().to_lowercase();
-        if trimmed != "y" && trimmed != "yes" {
+        if !prompt_confirm("\n   Continue?")? {
             println!("Cancelled.");
             return Ok(());
         }
     }
 
-    info!(
-        "CLI: Adding file to sync: {} (common: {})",
-        relative_str, common
-    );
+    info!("CLI: Adding {} to layer '{}'", relative_str, layer);
 
-    // Use appropriate SyncService method
-    let result = if common {
-        SyncService::add_common_file_to_sync(
-            &config,
-            &resolved_path,
-            &relative_str,
-            config.backup_enabled,
-        )?
-    } else {
-        SyncService::add_file_to_sync(
-            &config,
-            &resolved_path,
-            &relative_str,
-            config.backup_enabled,
-        )?
-    };
-
-    match result {
+    match SyncService::add_file_to_layer(
+        config,
+        &resolved_path,
+        &relative_str,
+        &layer,
+        config.backup_enabled,
+    )? {
         AddFileResult::Success => {
-            // Check if this is a custom file (not in default dotfile candidates)
-            if !common && SyncService::is_custom_file(&relative_str) {
-                // Add to config.custom_files if not already there
-                let mut config =
-                    Config::load_or_create(&config_path).context("Failed to load configuration")?;
+            // Custom files of the active profile are listed in the TUI's file browser.
+            if layer == config.active_profile && SyncService::is_custom_file(&relative_str) {
+                let mut config = Config::load_or_create(&ctx.config_path)
+                    .context("Failed to load configuration")?;
                 if !config.custom_files.contains(&relative_str) {
                     config.custom_files.push(relative_str.clone());
-                    config.save(&config_path)?;
+                    config.save(&ctx.config_path)?;
                 }
             }
-            let dest_type = if common { "common files" } else { "repository" };
-            println!("✅ Added {relative_str} to {dest_type} and created symlink");
+            println!("✅ Added {relative_str} to {}", layer_label(&layer));
         }
         AddFileResult::AlreadySynced => {
-            let dest_type = if common { "common" } else { "synced" };
-            println!("ℹ️  File is already {dest_type}: {relative_str}");
+            println!("ℹ️  {relative_str} is already in {}", layer_label(&layer));
         }
         AddFileResult::ValidationFailed(msg) => {
             eprintln!("❌ {msg}");
@@ -267,59 +288,110 @@ pub fn cmd_add(path: PathBuf, common: bool, yes: bool) -> Result<()> {
 }
 
 /// Execute the remove command.
-pub fn cmd_remove(path: String, common: bool, yes: bool) -> Result<()> {
-    let config_path = crate::utils::get_config_path();
-    let config = Config::load_or_create(&config_path).context("Failed to load configuration")?;
+pub fn cmd_remove(path: String, profile: Option<String>, common: bool, yes: bool) -> Result<()> {
+    let ctx = CliContext::load()?;
+    let layer = target_layer(&ctx, profile.as_deref(), common);
+    let config = &ctx.config;
 
-    // Show confirmation prompt unless --yes was passed
     if !yes {
-        let source = if common { "common files" } else { "profile" };
         println!(
-            "⚠️  Warning: This will remove {path} from {source} and restore the original file."
+            "⚠️  Warning: This will delete {path} from {}. If this machine uses that copy, it falls back to an inherited copy or is restored as a regular file.",
+            layer_label(&layer)
         );
-        print!("   Continue? [y/N]: ");
-        io::stdout().flush().context("Failed to flush stdout")?;
-
-        let mut input = String::new();
-        io::stdin()
-            .read_line(&mut input)
-            .context("Failed to read input")?;
-
-        let trimmed = input.trim().to_lowercase();
-        if trimmed != "y" && trimmed != "yes" {
+        if !prompt_confirm("   Continue?")? {
             println!("Cancelled.");
             return Ok(());
         }
     }
 
-    info!(
-        "CLI: Removing file from sync: {} (common: {})",
-        path, common
-    );
+    info!("CLI: Removing {} from layer '{}'", path, layer);
 
-    // Use appropriate SyncService method
-    let result = if common {
-        SyncService::remove_common_file_from_sync(&config, &path)?
-    } else {
-        SyncService::remove_file_from_sync(&config, &path)?
+    match SyncService::remove_file_from_layer(config, &path, &layer)? {
+        Some(change) => {
+            if layer == config.active_profile {
+                let mut config = Config::load_or_create(&ctx.config_path)
+                    .context("Failed to load configuration")?;
+                config.custom_files.retain(|f| f != &path);
+                config.save(&ctx.config_path)?;
+            }
+            println!(
+                "✅ Removed {path} from {}; {}",
+                layer_label(&layer),
+                home_note(&path, &change)
+            );
+        }
+        None => println!("ℹ️  {path} is not in {}", layer_label(&layer)),
+    }
+
+    Ok(())
+}
+
+/// Execute the move command.
+pub fn cmd_move(
+    path: &str,
+    to: &str,
+    from: Option<String>,
+    dedupe_siblings: bool,
+    yes: bool,
+) -> Result<()> {
+    let ctx = CliContext::load()?;
+    let config = &ctx.config;
+    check_layer(&ctx, to);
+    let from = match from {
+        Some(f) => {
+            check_layer(&ctx, &f);
+            f
+        }
+        None => SyncService::move_source(config, path).unwrap_or_else(|e| {
+            print_error(&e.to_string());
+            std::process::exit(1);
+        }),
     };
 
-    match result {
-        RemoveFileResult::Success => {
-            // Remove from config.custom_files if present
-            if !common {
-                let mut config =
-                    Config::load_or_create(&config_path).context("Failed to load configuration")?;
-                config.custom_files.retain(|f| f != &path);
-                config.save(&config_path)?;
-            }
-            let source_type = if common { "common files" } else { "sync" };
-            println!("✅ Removed {path} from {source_type} and restored original file");
+    let siblings = SyncService::sibling_copies(&config.repo_path, path, &from, to)?;
+    let dedupe: Vec<String> = if dedupe_siblings {
+        siblings
+            .iter()
+            .filter(|s| s.same_content)
+            .map(|s| s.profile.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !yes {
+        println!(
+            "Move {path} from {} to {}?",
+            layer_label(&from),
+            layer_label(to)
+        );
+        if !dedupe.is_empty() {
+            println!(
+                "   Also delete the identical copies in: {}",
+                dedupe.join(", ")
+            );
         }
-        RemoveFileResult::NotSynced => {
-            let source_type = if common { "common" } else { "synced" };
-            println!("ℹ️  File is not {source_type}: {path}");
+        if !prompt_confirm("   Continue?")? {
+            println!("Cancelled.");
+            return Ok(());
         }
+    }
+
+    let change = SyncService::move_file(config, path, &from, to, &dedupe)?;
+    println!(
+        "✅ Moved {path} from {} to {}; {}",
+        layer_label(&from),
+        layer_label(to),
+        home_note(path, &change)
+    );
+
+    for s in siblings.iter().filter(|s| !dedupe.contains(&s.profile)) {
+        let what = if s.same_content {
+            "an identical copy (pass --dedupe-siblings to delete it)"
+        } else {
+            "a different copy, which still overrides the moved file there"
+        };
+        print_warning(&format!("Profile '{}' keeps {what}", s.profile));
     }
 
     Ok(())
