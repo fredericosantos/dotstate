@@ -306,7 +306,7 @@ pub fn cmd_remove(path: String, profile: Option<String>, common: bool, yes: bool
 
     info!("CLI: Removing {} from layer '{}'", path, layer);
 
-    match SyncService::remove_file_from_layer(config, &path, &layer)? {
+    match SyncService::remove_file_from_layer(config, &path, &layer, config.backup_enabled)? {
         Some(change) => {
             if layer == config.active_profile {
                 let mut config = Config::load_or_create(&ctx.config_path)
@@ -377,7 +377,7 @@ pub fn cmd_move(
         }
     }
 
-    let change = SyncService::move_file(config, path, &from, to, &dedupe)?;
+    let change = SyncService::move_file(config, path, &from, to, &dedupe, config.backup_enabled)?;
     println!(
         "✅ Moved {path} from {} to {}; {}",
         layer_label(&from),

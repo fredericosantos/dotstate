@@ -1942,7 +1942,11 @@ impl DotfileSelectionScreen {
         if dotfile.is_common {
             info!("Removing common file from sync: {}", relative_path);
 
-            match SyncService::remove_common_file_from_sync(config, &relative_path) {
+            match SyncService::remove_common_file_from_sync(
+                config,
+                &relative_path,
+                self.state.backup_enabled,
+            ) {
                 Ok(crate::services::RemoveFileResult::Success) => {
                     // Update state
                     self.state.selected_for_sync.remove(&file_index);
@@ -1979,7 +1983,11 @@ impl DotfileSelectionScreen {
         } else {
             info!("Removing file from sync: {}", relative_path);
 
-            match SyncService::remove_file_from_sync(config, &relative_path) {
+            match SyncService::remove_file_from_sync(
+                config,
+                &relative_path,
+                self.state.backup_enabled,
+            ) {
                 Ok(crate::services::RemoveFileResult::Success) => {
                     // Update state
                     self.state.selected_for_sync.remove(&file_index);
@@ -2165,7 +2173,8 @@ impl DotfileSelectionScreen {
             // Move from common to profile
             info!("Moving {} from common to profile", relative_path);
 
-            match SyncService::move_from_common(config, &relative_path) {
+            match SyncService::move_from_common(config, &relative_path, self.state.backup_enabled)
+            {
                 Ok(()) => {
                     // Update state
                     self.state.dotfiles[file_index].is_common = false;
@@ -2193,12 +2202,13 @@ impl DotfileSelectionScreen {
             );
 
             let result = if profiles_to_cleanup.is_empty() {
-                SyncService::move_to_common(config, &relative_path)
+                SyncService::move_to_common(config, &relative_path, self.state.backup_enabled)
             } else {
                 SyncService::move_to_common_with_cleanup(
                     config,
                     &relative_path,
                     &profiles_to_cleanup,
+                    self.state.backup_enabled,
                 )
             };
 

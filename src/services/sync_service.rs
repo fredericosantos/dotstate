@@ -144,9 +144,18 @@ impl SyncService {
     }
 
     /// Remove a file from the active profile. See [`Self::remove_file_from_layer`].
-    pub fn remove_file_from_sync(config: &Config, relative_path: &str) -> Result<RemoveFileResult> {
+    pub fn remove_file_from_sync(
+        config: &Config,
+        relative_path: &str,
+        backup_enabled: bool,
+    ) -> Result<RemoveFileResult> {
         Ok(
-            match Self::remove_file_from_layer(config, relative_path, &config.active_profile)? {
+            match Self::remove_file_from_layer(
+                config,
+                relative_path,
+                &config.active_profile,
+                backup_enabled,
+            )? {
                 Some(_) => RemoveFileResult::Success,
                 None => RemoveFileResult::NotSynced,
             },
@@ -318,13 +327,16 @@ impl SyncService {
     /// Deletes the stored copy and the manifest entry. If that copy was the
     /// one the home path linked to, the home path falls back to the next
     /// layer's copy, or gets the content back as a regular file when no other
-    /// layer in the active chain has it.
+    /// layer in the active chain has it. When the fallback replaces something
+    /// at the home path, `backup_enabled` decides whether it is backed up
+    /// first, as in [`Self::add_file_to_layer`].
     ///
     /// Returns `None` when the layer does not track the file.
     pub fn remove_file_from_layer(
         config: &Config,
         relative_path: &str,
         layer: &str,
+        backup_enabled: bool,
     ) -> Result<Option<HomeChange>> {
         let repo_path = &config.repo_path;
         let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
@@ -349,7 +361,13 @@ impl SyncService {
         let change = if leaving.is_some() {
             HomeChange::Restored
         } else {
-            Self::reconcile_home(config, &manifest, relative_path, before.as_deref(), false)?
+            Self::reconcile_home(
+                config,
+                &manifest,
+                relative_path,
+                before.as_deref(),
+                backup_enabled,
+            )?
         };
         remove_path(&repo_file_path)?;
 
@@ -362,6 +380,8 @@ impl SyncService {
     /// passes through `$HOME`. The home path then follows layer priority (see
     /// [`HomeChange`]). After the move, the copies in `dedupe` (profiles that
     /// would inherit `to`, from [`Self::sibling_copies`]) are removed.
+    /// `backup_enabled` decides whether something replaced at the home path is
+    /// backed up first, as in [`Self::add_file_to_layer`].
     ///
     /// This is the one implementation of "move" for the CLI and the TUI.
     pub fn move_file(
@@ -370,6 +390,7 @@ impl SyncService {
         from: &str,
         to: &str,
         dedupe: &[String],
+        backup_enabled: bool,
     ) -> Result<HomeChange> {
         let repo_path = &config.repo_path;
         if from == to {
@@ -430,12 +451,20 @@ impl SyncService {
         let mut change = if leaving.is_some() {
             HomeChange::Restored
         } else {
-            Self::reconcile_home(config, &manifest, relative_path, before.as_deref(), false)?
+            Self::reconcile_home(
+                config,
+                &manifest,
+                relative_path,
+                before.as_deref(),
+                backup_enabled,
+            )?
         };
 
         for profile in dedupe {
             info!("Removing duplicate {} from '{}'", relative_path, profile);
-            if let Some(c) = Self::remove_file_from_layer(config, relative_path, profile)? {
+            if let Some(c) =
+                Self::remove_file_from_layer(config, relative_path, profile, backup_enabled)?
+            {
                 if c != HomeChange::Unchanged {
                     change = c;
                 }
@@ -839,9 +868,10 @@ impl SyncService {
     pub fn remove_common_file_from_sync(
         config: &Config,
         relative_path: &str,
+        backup_enabled: bool,
     ) -> Result<RemoveFileResult> {
         Ok(
-            match Self::remove_file_from_layer(config, relative_path, "common")? {
+            match Self::remove_file_from_layer(config, relative_path, "common", backup_enabled)? {
                 Some(_) => RemoveFileResult::Success,
                 None => RemoveFileResult::NotSynced,
             },
@@ -854,6 +884,7 @@ impl SyncService {
         config: &Config,
         relative_path: &str,
         profiles_to_cleanup: &[String],
+        backup_enabled: bool,
     ) -> Result<()> {
         Self::move_file(
             config,
@@ -861,18 +892,31 @@ impl SyncService {
             &config.active_profile,
             "common",
             profiles_to_cleanup,
+            backup_enabled,
         )
         .map(|_| ())
     }
 
     /// Move a file from the active profile to common. See [`Self::move_file`].
-    pub fn move_to_common(config: &Config, relative_path: &str) -> Result<()> {
-        Self::move_to_common_with_cleanup(config, relative_path, &[])
+    pub fn move_to_common(config: &Config, relative_path: &str, backup_enabled: bool) -> Result<()> {
+        Self::move_to_common_with_cleanup(config, relative_path, &[], backup_enabled)
     }
 
     /// Move a file from common to the active profile. See [`Self::move_file`].
-    pub fn move_from_common(config: &Config, relative_path: &str) -> Result<()> {
-        Self::move_file(config, relative_path, "common", &config.active_profile, &[]).map(|_| ())
+    pub fn move_from_common(
+        config: &Config,
+        relative_path: &str,
+        backup_enabled: bool,
+    ) -> Result<()> {
+        Self::move_file(
+            config,
+            relative_path,
+            "common",
+            &config.active_profile,
+            &[],
+            backup_enabled,
+        )
+        .map(|_| ())
     }
 
     /// Get the set of common files.

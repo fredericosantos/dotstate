@@ -94,7 +94,7 @@ fn remove_from_ancestor_restores_regular_file() -> Result<()> {
     let (env, config) = env()?;
     env.create_home_file(".a", "a")?;
     add(&env, &config, ".a", "macos")?;
-    let change = SyncService::remove_file_from_layer(&config, ".a", "macos")?;
+    let change = SyncService::remove_file_from_layer(&config, ".a", "macos", false)?;
     assert_eq!(change, Some(HomeChange::Restored));
     env.assert_home_regular_file(".a");
     assert_eq!(env.home_file_content(".a").as_deref(), Some("a"));
@@ -107,7 +107,7 @@ fn remove_from_ancestor_restores_regular_file() -> Result<()> {
 fn remove_from_unrelated_profile_leaves_home_alone() -> Result<()> {
     let (env, config) = env()?;
     seed(&env, "linux", ".b", "b")?;
-    let change = SyncService::remove_file_from_layer(&config, ".b", "linux")?;
+    let change = SyncService::remove_file_from_layer(&config, ".b", "linux", false)?;
     assert_eq!(change, Some(HomeChange::Unchanged));
     assert!(!env.home_file_exists(".b"));
     assert!(!stored(&env, "linux", ".b"));
@@ -124,7 +124,7 @@ fn child_copy_overrides_parent_and_removing_it_falls_back() -> Result<()> {
 
     // Removing the parent's copy does not touch the child's link.
     assert_eq!(
-        SyncService::remove_file_from_layer(&config, ".c", "macos")?,
+        SyncService::remove_file_from_layer(&config, ".c", "macos", false)?,
         Some(HomeChange::Unchanged)
     );
     env.assert_symlink_points_to(".c", &env.profile_file_path("macbook-pro", ".c"));
@@ -132,7 +132,7 @@ fn child_copy_overrides_parent_and_removing_it_falls_back() -> Result<()> {
     // Removing the child's copy falls back to the parent's.
     seed(&env, "macos", ".c", "parent")?;
     assert_eq!(
-        SyncService::remove_file_from_layer(&config, ".c", "macbook-pro")?,
+        SyncService::remove_file_from_layer(&config, ".c", "macbook-pro", false)?,
         Some(HomeChange::Linked("macos".to_string()))
     );
     env.assert_symlink_points_to(".c", &env.profile_file_path("macos", ".c"));
@@ -147,7 +147,7 @@ fn move_to_ancestor_relinks_without_switch() -> Result<()> {
     add(&env, &config, ".zshenv.d/50-rex.zsh", "macbook-pro")?;
 
     let from = SyncService::move_source(&config, ".zshenv.d/50-rex.zsh")?;
-    let change = SyncService::move_file(&config, ".zshenv.d/50-rex.zsh", &from, "macos", &[])?;
+    let change = SyncService::move_file(&config, ".zshenv.d/50-rex.zsh", &from, "macos", &[], false)?;
 
     assert_eq!(change, HomeChange::Linked("macos".to_string()));
     env.assert_symlink_points_to(
@@ -169,7 +169,7 @@ fn move_to_unrelated_profile_restores_home() -> Result<()> {
     let (env, config) = env()?;
     env.create_home_file(".d", "d")?;
     add(&env, &config, ".d", "macbook-pro")?;
-    let change = SyncService::move_file(&config, ".d", "macbook-pro", "linux", &[])?;
+    let change = SyncService::move_file(&config, ".d", "macbook-pro", "linux", &[], false)?;
     assert_eq!(change, HomeChange::Restored);
     env.assert_home_regular_file(".d");
     assert!(stored(&env, "linux", ".d"));
@@ -184,11 +184,11 @@ fn move_to_and_from_common() -> Result<()> {
     env.create_home_file(".e", "e")?;
     add(&env, &config, ".e", "macos")?;
 
-    SyncService::move_file(&config, ".e", "macos", "common", &[])?;
+    SyncService::move_file(&config, ".e", "macos", "common", &[], false)?;
     env.assert_symlink_points_to(".e", &env.common_path().join(".e"));
     assert_eq!(listed_in(&env, ".e")?, ["common"]);
 
-    SyncService::move_file(&config, ".e", "common", "macbook-pro", &[])?;
+    SyncService::move_file(&config, ".e", "common", "macbook-pro", &[], false)?;
     env.assert_symlink_points_to(".e", &env.profile_file_path("macbook-pro", ".e"));
     assert_eq!(listed_in(&env, ".e")?, ["macbook-pro"]);
     Ok(())
@@ -199,7 +199,7 @@ fn move_rejects_destination_that_already_has_the_file() -> Result<()> {
     let (env, config) = env()?;
     seed(&env, "macos", ".f", "1")?;
     seed(&env, "linux", ".f", "2")?;
-    assert!(SyncService::move_file(&config, ".f", "linux", "macos", &[]).is_err());
+    assert!(SyncService::move_file(&config, ".f", "linux", "macos", &[], false).is_err());
     assert_eq!(listed_in(&env, ".f")?, ["linux", "macos"]);
     Ok(())
 }
@@ -225,17 +225,18 @@ fn move_into_parent_reports_and_dedupes_sibling_copy() -> Result<()> {
     );
 
     // Without dedupe the sibling's copy stays.
-    SyncService::move_file(&config, ".g", "macbook-pro", "macos", &[])?;
+    SyncService::move_file(&config, ".g", "macbook-pro", "macos", &[], false)?;
     assert_eq!(listed_in(&env, ".g")?, ["linux", "macbook-air", "macos"]);
 
     // With dedupe it goes.
-    SyncService::move_file(&config, ".g", "macos", "macbook-pro", &[])?;
+    SyncService::move_file(&config, ".g", "macos", "macbook-pro", &[], false)?;
     SyncService::move_file(
         &config,
         ".g",
         "macbook-pro",
         "macos",
         &["macbook-air".to_string()],
+        false,
     )?;
     assert_eq!(listed_in(&env, ".g")?, ["linux", "macos"]);
     assert!(!stored(&env, "macbook-air", ".g"));
@@ -276,7 +277,7 @@ fn remove_refuses_when_home_folder_links_into_repo() -> Result<()> {
         fs::remove_dir_all(env.home_path(&dir))?;
         std::os::unix::fs::symlink(env.repo_path.join(layer).join(&dir), env.home_path(&dir))?;
 
-        let err = SyncService::remove_file_from_layer(&config, &path, layer).unwrap_err();
+        let err = SyncService::remove_file_from_layer(&config, &path, layer, false).unwrap_err();
         assert!(
             err.to_string().contains("links into the dotfiles repo"),
             "{err}"
@@ -304,7 +305,7 @@ fn remove_recreates_a_deleted_home_folder() -> Result<()> {
         let path = tracked(&env, &config, layer, &dir)?;
         fs::remove_dir_all(env.home_path(&dir))?;
 
-        let change = SyncService::remove_file_from_layer(&config, &path, layer)?;
+        let change = SyncService::remove_file_from_layer(&config, &path, layer, false)?;
         assert_eq!(change, Some(HomeChange::Restored));
         env.assert_home_regular_file(&path);
         assert_eq!(env.home_file_content(&path).as_deref(), Some("keep me"));
@@ -320,7 +321,7 @@ fn remove_keeps_stored_copy_when_home_has_a_different_real_file() -> Result<()> 
     fs::remove_file(env.home_path(&path))?;
     fs::write(env.home_path(&path), "edited by hand")?;
 
-    assert!(SyncService::remove_file_from_layer(&config, &path, "common").is_err());
+    assert!(SyncService::remove_file_from_layer(&config, &path, "common", false).is_err());
     assert!(stored(&env, "common", &path));
     assert_eq!(
         env.home_file_content(&path).as_deref(),
@@ -337,7 +338,7 @@ fn move_out_of_chain_refuses_when_home_folder_links_into_repo() -> Result<()> {
     fs::remove_dir_all(env.home_path(".mv"))?;
     std::os::unix::fs::symlink(env.repo_path.join("macbook-pro/.mv"), env.home_path(".mv"))?;
 
-    assert!(SyncService::move_file(&config, &path, "macbook-pro", "linux", &[]).is_err());
+    assert!(SyncService::move_file(&config, &path, "macbook-pro", "linux", &[], false).is_err());
     assert!(stored(&env, "macbook-pro", &path));
     assert!(!stored(&env, "linux", &path));
     assert_eq!(listed_in(&env, &path)?, ["macbook-pro"]);
@@ -438,7 +439,7 @@ fn add_and_move_refuse_a_folder_and_a_file_inside_it_in_different_layers() -> Re
     seed(&env, "linux", ".m", "folder-as-file")?;
     fs::create_dir_all(env.repo_path.join("macos/.m"))?;
     seed(&env, "macos", ".m/x.txt", "x")?;
-    let err = SyncService::move_file(&config, ".m/x.txt", "macos", "common", &[]).unwrap_err();
+    let err = SyncService::move_file(&config, ".m/x.txt", "macos", "common", &[], false).unwrap_err();
     assert!(
         err.to_string()
             .contains(".m/x.txt is inside the folder .m, which is tracked in profile 'linux'"),
@@ -471,5 +472,78 @@ fn sync_reconcile_tracks_a_correct_link_made_by_hand() -> Result<()> {
 
     env.assert_file_tracked(".h");
     env.assert_symlink_points_to(".h", &env.common_path().join(".h"));
+    Ok(())
+}
+
+/// Content of a backed-up file named `name`, searching every backup session.
+fn backed_up(env: &TestEnv, name: &str) -> Option<String> {
+    for session in fs::read_dir(&env.backup_dir).ok()?.flatten() {
+        let candidate = session.path().join(name);
+        if let Ok(content) = fs::read_to_string(&candidate) {
+            return Some(content);
+        }
+    }
+    None
+}
+
+/// Track `path` in `layer` with a real file at home, then replace the home
+/// link with a hand-made regular file. Returns once home holds `replaced`.
+fn hand_replaced(env: &TestEnv, config: &Config, path: &str, layer: &str) -> Result<()> {
+    env.create_home_file(path, "mine")?;
+    add(env, config, path, layer)?;
+    seed(env, "macos", path, "parent")?;
+    fs::remove_file(env.home_path(path))?;
+    fs::write(env.home_path(path), "hand-replaced")?;
+    Ok(())
+}
+
+#[test]
+fn remove_backs_up_a_hand_replaced_home_file_when_backup_enabled() -> Result<()> {
+    let (env, config) = env()?;
+    hand_replaced(&env, &config, ".bk", "macbook-pro")?;
+
+    // Removing the winning copy falls back to the ancestor's: the home path
+    // holds a real file, which must be backed up before it is replaced.
+    let change = SyncService::remove_file_from_layer(&config, ".bk", "macbook-pro", true)?;
+    assert_eq!(change, Some(HomeChange::Linked("macos".to_string())));
+    env.assert_symlink_points_to(".bk", &env.profile_file_path("macos", ".bk"));
+    assert_eq!(
+        backed_up(&env, ".bk").as_deref(),
+        Some("hand-replaced"),
+        "the hand-replaced home file was deleted without a backup"
+    );
+    Ok(())
+}
+
+#[test]
+fn remove_without_backup_leaves_no_backup_but_still_relinks() -> Result<()> {
+    let (env, config) = env()?;
+    hand_replaced(&env, &config, ".bk2", "macbook-pro")?;
+
+    // Backups off is the user's choice: the file is still replaced, nothing
+    // is backed up.
+    let change = SyncService::remove_file_from_layer(&config, ".bk2", "macbook-pro", false)?;
+    assert_eq!(change, Some(HomeChange::Linked("macos".to_string())));
+    env.assert_symlink_points_to(".bk2", &env.profile_file_path("macos", ".bk2"));
+    assert_eq!(backed_up(&env, ".bk2"), None);
+    Ok(())
+}
+
+#[test]
+fn move_backs_up_a_hand_replaced_home_file_when_backup_enabled() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".bm", "mine")?;
+    add(&env, &config, ".bm", "macbook-pro")?;
+    fs::remove_file(env.home_path(".bm"))?;
+    fs::write(env.home_path(".bm"), "hand-replaced")?;
+
+    let change = SyncService::move_file(&config, ".bm", "macbook-pro", "macos", &[], true)?;
+    assert_eq!(change, HomeChange::Linked("macos".to_string()));
+    env.assert_symlink_points_to(".bm", &env.profile_file_path("macos", ".bm"));
+    assert_eq!(
+        backed_up(&env, ".bm").as_deref(),
+        Some("hand-replaced"),
+        "the hand-replaced home file was deleted without a backup"
+    );
     Ok(())
 }
