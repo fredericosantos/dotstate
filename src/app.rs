@@ -385,18 +385,14 @@ impl App {
             }
             // Handle ManagePackages screen transitions
             if current_screen == Screen::ManagePackages {
-                // Load common and profile packages
-                let profile_packages = self
-                    .get_active_profile_info()
-                    .ok()
-                    .flatten()
-                    .map(|p| p.packages.clone())
-                    .unwrap_or_default();
-                let common_packages = self.load_common_packages_or_toast();
+                // Load common, display (own + inherited) and own packages
+                let (common_packages, profile_packages, own_packages) =
+                    self.load_package_lists_or_toast();
 
                 self.manage_packages_screen.update_all_packages(
                     common_packages,
                     profile_packages,
+                    own_packages,
                     &self.config.active_profile,
                 );
             } else if self.last_screen == Some(Screen::ManagePackages) {
@@ -956,16 +952,12 @@ impl App {
             {
                 // Only update packages if the profile has changed, to avoid interrupting
                 // any background checks or clearing state unnecessarily.
-                let profile_packages =
-                    if let Ok(Some(active_profile)) = self.get_active_profile_info() {
-                        active_profile.packages
-                    } else {
-                        Vec::new()
-                    };
-                let common_packages = self.load_common_packages_or_toast();
+                let (common_packages, profile_packages, own_packages) =
+                    self.load_package_lists_or_toast();
                 self.manage_packages_screen.update_all_packages(
                     common_packages,
                     profile_packages,
+                    own_packages,
                     &self.config.active_profile,
                 );
             }
@@ -1027,10 +1019,12 @@ impl App {
                     .start_installing_missing_packages();
             }
             ScreenAction::MovePackageToCommon { index } => {
+                // `index` addresses the profile's own list — the screen refuses
+                // inherited entries — so read the moved name from `own_packages`.
                 let moved_name = self
                     .manage_packages_screen
                     .state
-                    .packages
+                    .own_packages
                     .get(index)
                     .map(|p| p.name.clone());
                 let result = crate::services::PackageService::move_package_to_common(
@@ -1694,6 +1688,50 @@ impl App {
         packages
     }
 
+    /// Helper: load the Manage Packages screen's lists — common, display (the
+    /// active profile's own packages followed by the ones inherited from its
+    /// ancestors) and own. Failures warn and show an error toast, degrading to
+    /// empty lists so the screen still renders.
+    fn load_package_lists_or_toast(
+        &mut self,
+    ) -> (
+        Vec<crate::utils::profile_manifest::Package>,
+        Vec<crate::utils::profile_manifest::Package>,
+        Vec<crate::utils::profile_manifest::Package>,
+    ) {
+        let common_packages = self.load_common_packages_or_toast();
+        let repo_path = self.config.repo_path.clone();
+        let profile = self.config.active_profile.clone();
+
+        let own = match crate::services::PackageService::get_packages(&repo_path, &profile) {
+            Ok(packages) => packages,
+            Err(e) => {
+                warn!("Failed to load profile packages: {}", e);
+                self.toast_manager.push(Toast::new(
+                    format!("Failed to load profile packages: {e}"),
+                    crate::widgets::ToastVariant::Error,
+                ));
+                Vec::new()
+            }
+        };
+        let inherited =
+            match crate::services::PackageService::get_inherited_packages(&repo_path, &profile) {
+                Ok(packages) => packages,
+                Err(e) => {
+                    warn!("Failed to load inherited packages: {}", e);
+                    self.toast_manager.push(Toast::new(
+                        format!("Failed to load inherited packages: {e}"),
+                        crate::widgets::ToastVariant::Error,
+                    ));
+                    Vec::new()
+                }
+            };
+
+        let mut display = own.clone();
+        display.extend(inherited);
+        (common_packages, display, own)
+    }
+
     /// Helper: finish a package move between the profile and common lists. On success updates
     /// the Manage Packages screen (cache carry, selection, status check) and shows a toast; on
     /// failure shows an error toast and leaves the screen untouched.
@@ -1707,12 +1745,27 @@ impl App {
         to_common: bool,
     ) {
         match result {
-            Ok((common_packages, profile_packages)) => {
+            Ok((common_packages, own_packages)) => {
+                // Reload the inherited list: the move changed what the profile
+                // resolves to (a moved package may now shadow or reveal an
+                // ancestor's entry). A reload failure degrades to empty and warns.
+                let inherited =
+                    match crate::services::PackageService::get_inherited_packages(
+                        &self.config.repo_path,
+                        &self.config.active_profile,
+                    ) {
+                        Ok(packages) => packages,
+                        Err(e) => {
+                            warn!("Failed to reload inherited packages after move: {}", e);
+                            Vec::new()
+                        }
+                    };
                 self.manage_packages_screen.apply_package_move(
                     moved_name,
                     to_common,
                     common_packages,
-                    profile_packages,
+                    own_packages,
+                    inherited,
                     &self.config.active_profile,
                 );
                 let message = if to_common {
@@ -1732,14 +1785,6 @@ impl App {
                 ));
             }
         }
-    }
-
-    /// Helper: Get active profile info from manifest
-    fn get_active_profile_info(&self) -> Result<Option<crate::utils::ProfileInfo>> {
-        crate::services::ProfileService::get_profile_info(
-            &self.config.repo_path,
-            &self.config.active_profile,
-        )
     }
 
     /// Update remote URL based on `embed_credentials_in_url` setting.

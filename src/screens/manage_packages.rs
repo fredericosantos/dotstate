@@ -39,6 +39,40 @@ enum DisplayItem {
     PackageProfile(usize), // index into state.packages
 }
 
+/// True when the profile-section display entry at `display_index` is inherited:
+/// it is not among the profile's own packages (matched on name + manager).
+/// Inherited packages live in an ancestor's list, so Edit, Delete and Move
+/// refuse them.
+fn is_inherited_entry(state: &PackageManagerState, display_index: usize) -> bool {
+    state
+        .packages
+        .get(display_index)
+        .map(|package| {
+            !state
+                .own_packages
+                .iter()
+                .any(|p| p.name == package.name && p.manager == package.manager)
+        })
+        .unwrap_or(false)
+}
+
+/// Toast refusing Edit, Delete or Move on an inherited package.
+fn inherited_refusal(
+    state: &PackageManagerState,
+    display_index: usize,
+    verb: &str,
+) -> ScreenAction {
+    let name = state
+        .packages
+        .get(display_index)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "This package".to_string());
+    ScreenAction::ShowToast {
+        message: format!("'{name}' is inherited from an ancestor profile and cannot be {verb}"),
+        variant: crate::widgets::ToastVariant::Warning,
+    }
+}
+
 /// Identity of the selected package, kept across list rebuilds.
 #[derive(Debug)]
 struct RememberedSelection {
@@ -100,11 +134,18 @@ impl ManagePackagesScreen {
         &mut self.state
     }
 
-    /// Update both common and profile packages at once.
+    /// Update both lists at once.
+    ///
+    /// `profile_packages` is the display list: the profile's own packages followed
+    /// by the packages inherited from its ancestors. `own_packages` is the editable
+    /// subset (the profile's own list). Inherited entries are shown, checked and
+    /// installed, but Edit, Delete and Move refuse them (see
+    /// [`Self::own_index_for_display`]).
     pub fn update_all_packages(
         &mut self,
         common_packages: Vec<Package>,
         profile_packages: Vec<Package>,
+        own_packages: Vec<Package>,
         active_profile: &str,
     ) {
         let previous = self.remember_selection();
@@ -126,7 +167,8 @@ impl ManagePackagesScreen {
         self.state.common_packages = common_packages;
         self.state.common_package_statuses = common_statuses;
 
-        // Initialize profile package statuses from cache
+        // Initialize profile package statuses from cache. Inherited packages are
+        // checked and cached under the active profile, like the profile's own.
         let mut profile_statuses = Vec::with_capacity(profile_packages.len());
         for package in &profile_packages {
             if let Some(entry) = self.state.cache.get_status(active_profile, &package.name) {
@@ -140,11 +182,45 @@ impl ManagePackagesScreen {
             }
         }
         self.state.packages = profile_packages;
+        self.state.own_packages = own_packages;
         self.state.package_statuses = profile_statuses;
         self.restore_selection(previous);
     }
 
+    /// Rebuild the display list from disk — the active profile's own packages plus
+    /// those inherited from its ancestors — and refresh the screen with it.
+    ///
+    /// Call after any mutation (add, edit, delete, move, import) so the inherited
+    /// entries stay accurate. `common` is the common list to keep; callers usually
+    /// just got the fresh one from a service call. Read failures warn and degrade
+    /// to empty lists rather than leaving a stale display.
+    fn refresh_profile_display(&mut self, repo_path: &std::path::Path, common: Vec<Package>) {
+        let active_profile = self.state.active_profile.clone();
+        let own = match PackageService::get_packages(repo_path, &active_profile) {
+            Ok(packages) => packages,
+            Err(e) => {
+                warn!("Failed to reload profile packages: {}", e);
+                Vec::new()
+            }
+        };
+        let inherited =
+            match PackageService::get_inherited_packages(repo_path, &active_profile) {
+                Ok(packages) => packages,
+                Err(e) => {
+                    warn!("Failed to reload inherited packages: {}", e);
+                    Vec::new()
+                }
+            };
+        let mut display = own.clone();
+        display.extend(inherited);
+        self.update_all_packages(common, display, own, &active_profile);
+    }
+
     /// Apply the screen-side result of a package move between the profile and common lists.
+    ///
+    /// `own_packages` is the profile's own list after the move; `inherited_packages`
+    /// are the packages the profile gets from its ancestors (reloaded after the
+    /// move). The display list is rebuilt as own ++ inherited.
     ///
     /// Carries the package's cached status from its old scope to the new one (dropping the stale
     /// entry), rebuilds the lists (statuses come from the cache) and selects the moved package in
@@ -156,7 +232,8 @@ impl ManagePackagesScreen {
         moved_name: Option<&str>,
         to_common: bool,
         common_packages: Vec<Package>,
-        profile_packages: Vec<Package>,
+        own_packages: Vec<Package>,
+        inherited_packages: Vec<Package>,
         active_profile: &str,
     ) {
         let (from_scope, to_scope) = if to_common {
@@ -173,7 +250,9 @@ impl ManagePackagesScreen {
                 }
             }
         });
-        self.update_all_packages(common_packages, profile_packages, active_profile);
+        let mut display = own_packages.clone();
+        display.extend(inherited_packages);
+        self.update_all_packages(common_packages, display, own_packages, active_profile);
         if let Some(name) = moved_name {
             self.select_package_by_name(to_common, name);
         }
@@ -1209,6 +1288,11 @@ impl ManagePackagesScreen {
                         return Ok(ScreenAction::Refresh);
                     }
                     SelectedPackageItem::Profile(i) => {
+                        // Inherited packages live in an ancestor's list; the edit
+                        // popup would write to the wrong profile (or nowhere).
+                        if is_inherited_entry(state, i) {
+                            return Ok(inherited_refusal(state, i, "edited"));
+                        }
                         self.start_edit_package(i, false)?;
                         return Ok(ScreenAction::Refresh);
                     }
@@ -1219,6 +1303,9 @@ impl ManagePackagesScreen {
                 match selected_item {
                     SelectedPackageItem::Common(i) | SelectedPackageItem::Profile(i) => {
                         let is_common = matches!(selected_item, SelectedPackageItem::Common(_));
+                        if !is_common && is_inherited_entry(state, i) {
+                            return Ok(inherited_refusal(state, i, "deleted"));
+                        }
                         state.delete_index = Some(i);
                         state.is_adding_common = is_common;
                         state.popup_type = PackagePopupType::Delete;
@@ -1232,6 +1319,9 @@ impl ManagePackagesScreen {
                 // Move selected package to/from common
                 match selected_item {
                     SelectedPackageItem::Profile(i) => {
+                        if is_inherited_entry(state, i) {
+                            return Ok(inherited_refusal(state, i, "moved"));
+                        }
                         return Ok(ScreenAction::MovePackageToCommon { index: i });
                     }
                     SelectedPackageItem::Common(i) => {
@@ -1782,12 +1872,7 @@ impl ManagePackagesScreen {
                             } else {
                                 None
                             };
-                            let profile_packages = self.state.packages.clone();
-                            self.update_all_packages(
-                                common_packages,
-                                profile_packages,
-                                &active_profile,
-                            );
+                            self.refresh_profile_display(repo_path, common_packages);
                             self.select_package_by_name(true, &new_name);
                             if let Some(idx) = new_pkg_idx {
                                 if idx < self.state.common_package_statuses.len() {
@@ -1813,7 +1898,7 @@ impl ManagePackagesScreen {
                                 None
                             };
                             let common_packages = self.state.common_packages.clone();
-                            self.update_all_packages(common_packages, packages, &active_profile);
+                            self.refresh_profile_display(repo_path, common_packages);
                             self.select_package_by_name(false, &new_name);
                             if let Some(idx) = new_pkg_idx {
                                 if idx < self.state.package_statuses.len() {
@@ -2078,19 +2163,17 @@ impl ManagePackagesScreen {
                                     warn!("Failed to remove package from cache: {}", e);
                                 }
                             }
-                            let profile_packages = self.state.packages.clone();
-                            self.update_all_packages(common_packages, profile_packages, &active);
+                            self.refresh_profile_display(&config.repo_path, common_packages);
                         } else {
                             let pkg_name = state.packages.get(idx).map(|p| p.name.clone());
-                            let profile_packages =
-                                PackageService::delete_package(&config.repo_path, &active, idx)?;
+                            PackageService::delete_package(&config.repo_path, &active, idx)?;
                             if let Some(name) = pkg_name {
                                 if let Err(e) = self.state.cache.remove_status(&active, &name) {
                                     warn!("Failed to remove package from cache: {}", e);
                                 }
                             }
                             let common_packages = self.state.common_packages.clone();
-                            self.update_all_packages(common_packages, profile_packages, &active);
+                            self.refresh_profile_display(&config.repo_path, common_packages);
                         }
                         self.reset_state();
                         return Ok(ScreenAction::Refresh);
@@ -2447,9 +2530,9 @@ impl ManagePackagesScreen {
             });
 
             match PackageService::add_package(&config.repo_path, &config.active_profile, package) {
-                Ok(profile_packages) => {
+                Ok(_) => {
                     let common = self.state.common_packages.clone();
-                    self.update_all_packages(common, profile_packages, &config.active_profile);
+                    self.refresh_profile_display(&config.repo_path, common);
                     packages_imported = true;
                 }
                 Err(e) => {
@@ -3778,9 +3861,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut screen = ManagePackagesScreen::new();
         screen.state.cache = PackageCache::with_path(tmp.path().join("package_status.json"));
+        let profile_packages: Vec<Package> =
+            profile.iter().map(|n| custom_package(n, "true")).collect();
+        // No inheritance in these fixtures: the display list is the own list.
         screen.update_all_packages(
             common.iter().map(|n| custom_package(n, "true")).collect(),
-            profile.iter().map(|n| custom_package(n, "true")).collect(),
+            profile_packages.clone(),
+            profile_packages,
             "main",
         );
         (screen, tmp)
@@ -3821,7 +3908,7 @@ mod tests {
 
         // Deleting the last package leaves nothing selected.
         let (mut screen, _tmp) = screen_with(&[], &["p0"]);
-        screen.update_all_packages(Vec::new(), Vec::new(), "main");
+        screen.update_all_packages(Vec::new(), Vec::new(), Vec::new(), "main");
         assert_eq!(screen.state.list_state.selected(), None);
         assert!(matches!(
             screen.get_selected_item(),
@@ -3882,6 +3969,7 @@ mod tests {
         screen.update_all_packages(
             vec![custom_package("c0", "true")],
             vec![custom_package("p0", "true"), custom_package("p1", "true")],
+            vec![custom_package("p0", "true"), custom_package("p1", "true")],
             "main",
         );
         assert_eq!(selected(&screen), sel(false, "p1"));
@@ -3893,6 +3981,7 @@ mod tests {
         let (mut screen, _tmp) = screen_with(&["c0"], &["p0"]);
         screen.update_all_packages(
             vec![custom_package("c0", "true"), custom_package("c1", "true")],
+            vec![custom_package("p0", "true")],
             vec![custom_package("p0", "true")],
             "main",
         );
@@ -3908,12 +3997,18 @@ mod tests {
         screen.update_all_packages(
             Vec::new(),
             vec![custom_package("p0", "true"), custom_package("p2", "true")],
+            vec![custom_package("p0", "true"), custom_package("p2", "true")],
             "main",
         );
         assert_eq!(selected(&screen), sel(false, "p2"));
 
         // Delete the last: clamps to the new last.
-        screen.update_all_packages(Vec::new(), vec![custom_package("p0", "true")], "main");
+        screen.update_all_packages(
+            Vec::new(),
+            vec![custom_package("p0", "true")],
+            vec![custom_package("p0", "true")],
+            "main",
+        );
         assert_eq!(selected(&screen), sel(false, "p0"));
 
         // Delete the last of the common section: stays in common rather than jumping below.
@@ -3922,6 +4017,7 @@ mod tests {
         assert_eq!(selected(&screen), sel(true, "c1"));
         screen.update_all_packages(
             vec![custom_package("c0", "true")],
+            vec![custom_package("p0", "true")],
             vec![custom_package("p0", "true")],
             "main",
         );
@@ -3934,6 +4030,7 @@ mod tests {
         assert_eq!(selected(&screen), sel(false, "p0"));
         screen.update_all_packages(
             vec![custom_package("c0", "true"), custom_package("c1", "true")],
+            Vec::new(),
             Vec::new(),
             "main",
         );
@@ -3948,6 +4045,11 @@ mod tests {
         // c0 moves to the profile; the common header disappears, rows: [Hp, c0, p0, p1].
         screen.update_all_packages(
             Vec::new(),
+            vec![
+                custom_package("c0", "true"),
+                custom_package("p0", "true"),
+                custom_package("p1", "true"),
+            ],
             vec![
                 custom_package("c0", "true"),
                 custom_package("p0", "true"),
@@ -3968,9 +4070,50 @@ mod tests {
                 custom_package("p0", "true"),
                 custom_package("p1", "true"),
             ],
+            vec![
+                custom_package("c0", "true"),
+                custom_package("p0", "true"),
+                custom_package("p1", "true"),
+            ],
             "main",
         );
         assert_eq!(selected(&screen), sel(false, "p1"));
+    }
+
+    /// The profile section shows own ++ inherited; own keeps display index == own
+    /// index, and Edit, Delete and Move refuse inherited entries.
+    #[test]
+    fn inherited_entries_display_after_own_and_refuse_mutations() {
+        let (mut screen, _tmp) = screen_with(&[], &["own-pkg"]);
+        let own = vec![custom_package("own-pkg", "true")];
+        let mut display = own.clone();
+        display.push(custom_package("inherited-pkg", "true"));
+        screen.update_all_packages(Vec::new(), display, own, "main");
+
+        // Rows: [Hp, own-pkg, inherited-pkg] -> flat indices 1 and 2.
+        assert_eq!(screen.state.packages.len(), 2);
+        assert_eq!(screen.state.own_packages.len(), 1);
+        assert_eq!(screen.state.packages[0].name, "own-pkg");
+        assert_eq!(screen.state.packages[1].name, "inherited-pkg");
+
+        // The inherited entry refuses Edit, Delete and Move.
+        screen.state.list_state.select(Some(2));
+        for action in [Action::Edit, Action::Delete, Action::Move] {
+            let result = screen.handle_main_list_action(action).unwrap();
+            assert!(
+                matches!(result, ScreenAction::ShowToast { .. }),
+                "{action:?} on an inherited package must be refused with a toast"
+            );
+        }
+        assert_eq!(screen.state.popup_type, PackagePopupType::None);
+        assert!(screen.state.delete_index.is_none());
+
+        // An own package is still editable, and the edit popup addresses the own index.
+        screen.state.list_state.select(Some(1));
+        let result = screen.handle_main_list_action(Action::Edit).unwrap();
+        assert!(matches!(result, ScreenAction::Refresh));
+        assert_eq!(screen.state.popup_type, PackagePopupType::Edit);
+        assert_eq!(screen.state.add_editing_index, Some(0));
     }
 
     /// A newly added *common* package must be checked even after `reset_state()` cleared
@@ -3980,7 +4123,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut screen = ManagePackagesScreen::new();
         screen.state.cache = PackageCache::with_path(tmp.path().join("package_status.json"));
-        screen.update_all_packages(vec![custom_package("missing", "false")], Vec::new(), "main");
+        screen.update_all_packages(
+            vec![custom_package("missing", "false")],
+            Vec::new(),
+            Vec::new(),
+            "main",
+        );
 
         // State as left by the save handler: new common package, popup state reset.
         screen.state.newly_added_index = Some((0, true));
@@ -4013,12 +4161,13 @@ mod tests {
         // Make the `checking_is_common` default (true) distinguishable from a started check.
         screen.state.checking_is_common = false;
 
-        // Service result after moving p1: common = [p1], profile = [p0].
+        // Service result after moving p1: common = [p1], own = [p0], nothing inherited.
         screen.apply_package_move(
             Some("p1"),
             true,
             vec![custom_package("p1", "true")],
             vec![custom_package("p0", "true")],
+            Vec::new(),
             "main",
         );
 
@@ -4047,12 +4196,14 @@ mod tests {
         screen.state.checking_is_common = false;
         assert!(!screen.state.is_checking);
 
-        // Service result after moving c0 to the profile: common = [c1], profile = [c0, p0].
+        // Service result after moving c0 to the profile: common = [c1], own = [c0, p0],
+        // nothing inherited.
         screen.apply_package_move(
             Some("c0"),
             false,
             vec![custom_package("c1", "true")],
             vec![custom_package("c0", "true"), custom_package("p0", "true")],
+            Vec::new(),
             "main",
         );
 
@@ -4084,6 +4235,7 @@ mod tests {
             false,
             Vec::new(),
             vec![custom_package("c0", "true"), custom_package("p0", "true")],
+            Vec::new(),
             "main",
         );
 

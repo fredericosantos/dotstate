@@ -624,6 +624,44 @@ impl PackageService {
         manifest.resolve_packages(profile_name)
     }
 
+    /// The packages a profile gets from its ancestors: the resolved list minus the
+    /// profile's own packages and the common packages, matched on name + manager
+    /// (the key [`ProfileManifest::resolve_packages`] merges on).
+    ///
+    /// Common packages are NOT included: callers that show them in a separate
+    /// section (the TUI) must not double-count them. A package the profile owns
+    /// itself — including an override of an ancestor's package — is not inherited.
+    ///
+    /// A profile that is not in the manifest has no ancestors, so it inherits
+    /// nothing: the result is empty, not an error.
+    pub fn get_inherited_packages(
+        repo_path: &Path,
+        profile_name: &str,
+    ) -> Result<Vec<Package>> {
+        let manifest = ProfileManifest::load_or_backfill(repo_path)?;
+        if !manifest.has_profile(profile_name) {
+            return Ok(Vec::new());
+        }
+        let resolved = manifest.resolve_packages(profile_name)?;
+
+        let own = manifest
+            .profiles
+            .iter()
+            .find(|p| p.name == profile_name)
+            .map(|p| &p.packages)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let same = |a: &Package, list: &[Package]| {
+            list.iter()
+                .any(|p| p.name == a.name && p.manager == a.manager)
+        };
+
+        Ok(resolved
+            .into_iter()
+            .filter(|p| !same(p, own) && !same(p, &manifest.common.packages))
+            .collect())
+    }
+
     /// Get common packages shared across all profiles.
     pub fn get_common_packages(repo_path: &Path) -> Result<Vec<Package>> {
         let manifest = ProfileManifest::load_or_backfill(repo_path)?;
@@ -1505,6 +1543,66 @@ mod tests {
             PackageService::descendants(&manifest, "base"),
             ["work", "laptop"]
         );
+    }
+
+    #[test]
+    fn test_get_inherited_packages_excludes_own_and_common() {
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        // base: git/brew, work: curl/brew, common: rclone/brew,
+        // laptop: git/brew (an override of base's git with the same manager).
+        PackageService::add_package(repo, "base", make_test_package("git")).unwrap();
+        PackageService::add_package(repo, "work", make_test_package("curl")).unwrap();
+        PackageService::add_common_package(repo, make_test_package("rclone")).unwrap();
+        PackageService::add_package(repo, "laptop", make_test_package("git")).unwrap();
+
+        let names = |profile: &str| -> Vec<String> {
+            PackageService::get_inherited_packages(repo, profile)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.name)
+                .collect()
+        };
+        // laptop's own git covers the inherited one; curl comes from work;
+        // rclone is common and must not be double-counted.
+        assert_eq!(names("laptop"), vec!["curl".to_string()]);
+        // work inherits only base's git.
+        assert_eq!(names("work"), vec!["git".to_string()]);
+        // other has no ancestors.
+        assert!(names("other").is_empty());
+        // A profile not in the manifest has no ancestors: empty, not an error.
+        assert!(PackageService::get_inherited_packages(repo, "ghost")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_get_inherited_packages_keeps_same_name_different_manager() {
+        // Pre-existing clash (hand-built): base has git/brew, laptop has git/apt.
+        // The resolved list keeps both entries; only base's is inherited.
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        let mut manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        manifest
+            .profiles
+            .iter_mut()
+            .find(|p| p.name == "base")
+            .unwrap()
+            .packages
+            .push(make_pkg_with("git", PackageManager::Brew));
+        manifest
+            .profiles
+            .iter_mut()
+            .find(|p| p.name == "laptop")
+            .unwrap()
+            .packages
+            .push(make_pkg_with("git", PackageManager::Apt));
+        manifest.save(repo).unwrap();
+
+        let inherited = PackageService::get_inherited_packages(repo, "laptop").unwrap();
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0].name, "git");
+        assert_eq!(inherited[0].manager, PackageManager::Brew);
     }
 
     // ---- moves go through the name rule ----
