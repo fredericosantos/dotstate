@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use crate::utils::profile_validation::validate_profile_name;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -242,8 +243,20 @@ impl ProfileManifest {
                                 manifest.common.synced_files = common_files;
                             }
                         } else {
-                            // This looks like a profile folder
-                            manifest.add_profile(name.to_string(), None);
+                            // This looks like a profile folder. Admit it only if the
+                            // create path would accept the name too, so backfilled
+                            // manifests never hold names `validate_profile_name`
+                            // rejects (reserved words, spaces, >50 chars, ...).
+                            let existing: Vec<String> =
+                                manifest.profiles.iter().map(|p| p.name.clone()).collect();
+                            match validate_profile_name(name, &existing) {
+                                Ok(()) => manifest.add_profile(name.to_string(), None),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Skipping folder '{name}' during manifest backfill: {e}"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -919,6 +932,34 @@ mod tests {
         assert!(ProfileManifest::is_reserved_name("COMMON"));
         assert!(!ProfileManifest::is_reserved_name("work"));
         assert!(!ProfileManifest::is_reserved_name("personal"));
+    }
+
+    #[test]
+    fn test_backfill_skips_names_validation_rejects() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path();
+
+        // One valid profile folder plus folders whose names
+        // `validate_profile_name` rejects: reserved names and a space.
+        for name in ["valid_profile", "backup", "build", "my folder"] {
+            let dir = repo_path.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".file"), "content").unwrap();
+        }
+        // The common folder must still be backfilled as common files.
+        let common = repo_path.join("common");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::write(common.join(".gitconfig"), "content").unwrap();
+
+        let manifest = ProfileManifest::backfill_from_repo(repo_path).unwrap();
+        let mut names: Vec<&str> = manifest.profiles.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["valid_profile"],
+            "backfill must only admit names the create path would accept"
+        );
+        assert!(manifest.is_common_file(".gitconfig"));
     }
 
     #[test]
