@@ -13,7 +13,8 @@ use tracing::{error, info, warn};
 /// Result of a profile switch operation.
 #[derive(Debug)]
 pub struct ProfileSwitchResult {
-    /// Number of symlinks removed from old profile.
+    /// Number of tracked symlinks removed on switch: the old profile's links
+    /// and the common links (a switch deactivates ALL tracked symlinks).
     pub removed_count: usize,
     /// Number of symlinks created for new profile.
     pub created_count: usize,
@@ -980,7 +981,9 @@ mod tests {
 
     #[test]
     fn test_rename_active_profile_fails_when_symlink_update_fails() {
-        let _lock = crate::services::test_env_lock().lock().unwrap();
+        let _lock = crate::services::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let env = TestEnv::set();
         let repo = env.repo();
 
@@ -1013,7 +1016,9 @@ mod tests {
 
     #[test]
     fn test_rename_active_profile_updates_tracked_symlinks() {
-        let _lock = crate::services::test_env_lock().lock().unwrap();
+        let _lock = crate::services::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let env = TestEnv::set();
         let repo = env.repo();
 
