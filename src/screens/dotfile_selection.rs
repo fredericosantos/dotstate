@@ -1295,7 +1295,7 @@ impl DotfileSelectionScreen {
 
         // Handle explicit chars 'y' and 'n'
         match key_code {
-            KeyCode::Char('y' | 'f') => {
+            KeyCode::Char('y') => {
                 if let Some(idx) = self.state.confirm_move {
                     if idx < self.state.dotfiles.len() {
                         let dotfile = &self.state.dotfiles[idx];
@@ -2656,6 +2656,35 @@ mod tests {
         );
 
         assert!(move_cleanup_profiles(None).is_empty());
+    }
+
+    #[test]
+    fn move_confirm_ignores_the_undocumented_f_key() {
+        let mut screen = DotfileSelectionScreen::new();
+        screen.state.dotfiles = vec![dotfile(".a", false, None)];
+        screen.state.confirm_move = Some(0);
+        let config = Config::default();
+
+        // 'f' appears in no dialog footer and no keymap: it must not force a
+        // move (which deletes sibling copies).
+        let action = screen
+            .handle_move_confirm(KeyCode::Char('f'), &config)
+            .unwrap();
+        assert!(matches!(action, ScreenAction::None), "{action:?}");
+        assert_eq!(
+            screen.state.confirm_move,
+            Some(0),
+            "the dialog stays open on an unhandled key"
+        );
+
+        // The documented keys still work.
+        let action = screen
+            .handle_move_confirm(KeyCode::Char('y'), &config)
+            .unwrap();
+        assert!(
+            matches!(action, ScreenAction::MoveToCommon { .. }),
+            "{action:?}"
+        );
     }
 
     #[test]
