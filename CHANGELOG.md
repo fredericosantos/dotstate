@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Updates**: The update check, `dotstate upgrade` and the TUI update notice now use this fork's GitHub releases (fredericosantos/dotstate), not upstream's, and suggest `cargo install --git … --tag <version> --locked --force`. Upstream lacks manifest v3, so its releases must never replace this build. The crates.io and Homebrew workflows run only on upstream. Fork versions are `X.Y.Z-fsx.N`.
 - **Packages**: A profile's package list now includes the `[common]` packages as the lowest layer, like common files. `packages list`, `check` and `install` for a profile (for example `packages install --profile macbook-pro`) cover common, every ancestor and the profile itself. `--common` still selects the common list alone.
 - **Profiles**: The profile list is now a tree. Each profile is nested under the profile it inherits from, to any depth, and `common` is not a row because it applies everywhere. The inheritance arrow and the cursor glyph are gone; the leading column shows the active profile and the selected row keeps its highlight colours. Each row shows its total and own file counts.
 - **Profiles**: The details pane groups files by the layer that provides them: `common`, then each ancestor from the root down, then `own`, with a count per layer. It scrolls with the page keys and the mouse wheel instead of stopping at ten files.

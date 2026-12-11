@@ -6,6 +6,8 @@ on:
 
 jobs:
   publish:
+    # crates.io's `dotstate` crate belongs to upstream; this fork releases on GitHub only.
+    if: github.repository == 'serkanyersen/dotstate'
     runs-on: ubuntu-latest
 
     steps:

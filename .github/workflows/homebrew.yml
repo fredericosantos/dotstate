@@ -12,7 +12,8 @@ permissions:
 jobs:
   bump-tap:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    # The Homebrew tap belongs to upstream; this fork releases on GitHub only.
+    if: ${{ github.repository == 'serkanyersen/dotstate' && github.event.workflow_run.conclusion == 'success' }}
     steps:
       - name: Extract version
         id: v
