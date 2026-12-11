@@ -462,7 +462,7 @@ mod tests {
             layers_tracking(&manifest, ".shared"),
             vec!["common".to_string()]
         );
-        assert!(layers_tracking(&manifest, ".gone").is_empty());
+        assert_eq!(layers_tracking(&manifest, ".gone").len(), 0);
     }
 
     #[test]

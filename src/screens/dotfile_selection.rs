@@ -2257,22 +2257,19 @@ fn apply_remove_change(
     index: usize,
     change: &crate::services::HomeChange,
 ) {
-    match change {
-        crate::services::HomeChange::Linked(layer) => {
-            dotfile.synced = true;
-            dotfile.is_common = layer == "common";
-            dotfile.inherited_from = if dotfile.is_common {
-                None
-            } else {
-                Some(layer.clone())
-            };
-        }
-        _ => {
-            selected.remove(&index);
-            dotfile.synced = false;
-            dotfile.is_common = false;
-            dotfile.inherited_from = None;
-        }
+    if let crate::services::HomeChange::Linked(layer) = change {
+        dotfile.synced = true;
+        dotfile.is_common = layer == "common";
+        dotfile.inherited_from = if dotfile.is_common {
+            None
+        } else {
+            Some(layer.clone())
+        };
+    } else {
+        selected.remove(&index);
+        dotfile.synced = false;
+        dotfile.is_common = false;
+        dotfile.inherited_from = None;
     }
 }
 
@@ -2665,7 +2662,7 @@ mod tests {
             vec!["air", "linux", "server"]
         );
 
-        assert!(move_cleanup_profiles(None).is_empty());
+        assert_eq!(move_cleanup_profiles(None).len(), 0);
     }
 
     #[test]

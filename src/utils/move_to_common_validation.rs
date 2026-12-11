@@ -583,7 +583,7 @@ mod tests {
             MoveToCommonConflict::MissingCopyInProfile { ref profile_name }
                 if profile_name == "profile_b"
         ));
-        assert!(result.profiles_to_cleanup.is_empty());
+        assert_eq!(result.profiles_to_cleanup.len(), 0);
         assert!(!result.all_auto_resolvable);
     }
 }
