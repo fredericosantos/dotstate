@@ -387,6 +387,71 @@ mod tests {
     }
 
     #[test]
+    fn test_files_have_same_content_directories_same_names_different_content() {
+        // A "same content" verdict drives automatic deletion of the other
+        // profile's stored copy, so directories with identical entry names
+        // but different file contents must NOT compare as the same.
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("dir1");
+        let dir2 = temp_dir.path().join("dir2");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+
+        fs::write(dir1.join("config.toml"), b"original").unwrap();
+        fs::write(dir2.join("config.toml"), b"different content").unwrap();
+
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
+    }
+
+    #[test]
+    fn test_files_have_same_content_directories_nested_difference() {
+        // Same names at the top level, different content one level down.
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("dir1");
+        let dir2 = temp_dir.path().join("dir2");
+        fs::create_dir_all(dir1.join("nested")).unwrap();
+        fs::create_dir_all(dir2.join("nested")).unwrap();
+
+        fs::write(dir1.join("nested").join("file.txt"), b"a").unwrap();
+        fs::write(dir2.join("nested").join("file.txt"), b"b").unwrap();
+
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
+    }
+
+    #[test]
+    fn test_files_have_same_content_directories_identical() {
+        // Identical nested structure and content still compares as the same.
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("dir1");
+        let dir2 = temp_dir.path().join("dir2");
+        fs::create_dir_all(dir1.join("nested")).unwrap();
+        fs::create_dir_all(dir2.join("nested")).unwrap();
+
+        fs::write(dir1.join("file.txt"), b"same").unwrap();
+        fs::write(dir2.join("file.txt"), b"same").unwrap();
+        fs::write(dir1.join("nested").join("file.txt"), b"also same").unwrap();
+        fs::write(dir2.join("nested").join("file.txt"), b"also same").unwrap();
+
+        assert!(files_have_same_content(&dir1, &dir2).unwrap());
+    }
+
+    #[test]
+    fn test_files_have_same_content_directories_extra_entry() {
+        // One directory holds an extra entry: not the same.
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("dir1");
+        let dir2 = temp_dir.path().join("dir2");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+
+        fs::write(dir1.join("file.txt"), b"x").unwrap();
+        fs::write(dir2.join("file.txt"), b"x").unwrap();
+        fs::write(dir2.join("extra.txt"), b"y").unwrap();
+
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
+    }
+
+    #[test]
     fn test_path_hierarchy_conflicts_parent() {
         let temp_dir = TempDir::new().unwrap();
         let repo_path = temp_dir.path();
@@ -585,5 +650,46 @@ mod tests {
         ));
         assert_eq!(result.profiles_to_cleanup.len(), 0);
         assert!(!result.all_auto_resolvable);
+    }
+
+    #[test]
+    fn test_validate_move_to_common_directory_same_names_different_content() {
+        // Directories with identical entry names but different file contents
+        // must block the move: an auto-resolved "same content" verdict would
+        // delete profile_b's stored copy without warning.
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path();
+
+        let profile_a = repo_path.join("profile_a");
+        let profile_b = repo_path.join("profile_b");
+        fs::create_dir_all(profile_a.join(".config")).unwrap();
+        fs::create_dir_all(profile_b.join(".config")).unwrap();
+
+        fs::write(profile_a.join(".config").join("settings.json"), b"a").unwrap();
+        fs::write(
+            profile_b.join(".config").join("settings.json"),
+            b"different",
+        )
+        .unwrap();
+
+        let mut manifest = crate::utils::ProfileManifest::default();
+        manifest.add_profile("profile_a".to_string(), None);
+        manifest.add_profile("profile_b".to_string(), None);
+        manifest
+            .update_synced_files("profile_a", vec![".config".to_string()])
+            .unwrap();
+        manifest
+            .update_synced_files("profile_b", vec![".config".to_string()])
+            .unwrap();
+        manifest.save(repo_path).unwrap();
+
+        let result = validate_move_to_common(repo_path, "profile_a", ".config").unwrap();
+
+        assert!(!result.can_proceed);
+        assert_eq!(result.profiles_to_cleanup, Vec::<String>::new());
+        assert!(result
+            .conflicts
+            .iter()
+            .any(|c| { matches!(c, MoveToCommonConflict::DifferentContentInProfile { .. }) }));
     }
 }
