@@ -321,7 +321,11 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
             skipped.len()
         );
         if skipped.len() > preview.len() {
-            message.push_str(&format!(" (showing {} of {})", preview.len(), skipped.len()));
+            message.push_str(&format!(
+                " (showing {} of {})",
+                preview.len(),
+                skipped.len()
+            ));
         }
         return Err(anyhow::anyhow!("{message}: {}", preview.join("; ")));
     }

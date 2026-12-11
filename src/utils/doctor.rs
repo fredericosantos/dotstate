@@ -761,9 +761,7 @@ impl Doctor {
                             ),
                             ValidationStatus::Warning,
                             None,
-                            Some(vec![
-                                "Git sync expects a remote named 'origin'".to_string()
-                            ]),
+                            Some(vec!["Git sync expects a remote named 'origin'".to_string()]),
                             start,
                         );
                     }
@@ -1404,25 +1402,24 @@ impl Doctor {
         // Winning layer per relative path: a link must point at the copy
         // resolve_files picks (profile own > ancestors > common), not just
         // at whatever source the tracking entry happens to record.
-        let winners: HashMap<String, std::path::PathBuf> = ProfileManifest::load(
-            &self.config.repo_path,
-        )
-        .and_then(|m| m.resolve_files(&self.config.active_profile))
-        .map(|resolved| {
-            resolved
-                .into_iter()
-                .map(|f| {
-                    (
-                        f.relative_path.clone(),
-                        self.config
-                            .repo_path
-                            .join(&f.source_profile)
-                            .join(&f.relative_path),
-                    )
+        let winners: HashMap<String, std::path::PathBuf> =
+            ProfileManifest::load(&self.config.repo_path)
+                .and_then(|m| m.resolve_files(&self.config.active_profile))
+                .map(|resolved| {
+                    resolved
+                        .into_iter()
+                        .map(|f| {
+                            (
+                                f.relative_path.clone(),
+                                self.config
+                                    .repo_path
+                                    .join(&f.source_profile)
+                                    .join(&f.relative_path),
+                            )
+                        })
+                        .collect()
                 })
-                .collect()
-        })
-        .unwrap_or_default();
+                .unwrap_or_default();
         let home = crate::utils::get_home_dir();
 
         let mut invalid = Vec::new();
@@ -1443,7 +1440,9 @@ impl Doctor {
             match classify_symlink(tracked, expected) {
                 SymlinkHealth::Ok => {}
                 SymlinkHealth::Missing => broken.push(tracked.target.display().to_string()),
-                SymlinkHealth::NotASymlink => not_symlinks.push(tracked.target.display().to_string()),
+                SymlinkHealth::NotASymlink => {
+                    not_symlinks.push(tracked.target.display().to_string());
+                }
                 SymlinkHealth::WrongTarget(link_target) => invalid.push(format!(
                     "{} -> {} (expected {})",
                     tracked.target.display(),
@@ -1511,10 +1510,7 @@ impl Doctor {
             );
         }
 
-        if invalid.is_empty()
-            && broken.is_empty()
-            && dangling.is_empty()
-            && not_symlinks.is_empty()
+        if invalid.is_empty() && broken.is_empty() && dangling.is_empty() && not_symlinks.is_empty()
         {
             self.add_result(
                 "Symlinks",

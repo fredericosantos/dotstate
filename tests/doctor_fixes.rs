@@ -12,7 +12,7 @@ use anyhow::Result;
 use common::TestEnv;
 use dotstate::config::{Config, RepoMode};
 use dotstate::utils::doctor::{
-    Doctor, DoctorOptions, DoctorReport, ValidationStatus, ValidationResult,
+    Doctor, DoctorOptions, DoctorReport, ValidationResult, ValidationStatus,
 };
 
 fn doctor_config(env: &TestEnv, active_profile: &str, backup_enabled: bool) -> Config {
@@ -41,7 +41,7 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
 }
 
 /// Finding 19: the dangling-symlink result must carry the check's real
-/// duration, not ~0 from a fresh Instant::now() created at add_result
+/// duration, not ~0 from a fresh `Instant::now()` created at `add_result`
 /// time. With enough entries the scan measurably exceeds 1ms, while the
 /// buggy version always reports 0.
 #[test]
@@ -60,12 +60,14 @@ fn doctor_dangling_result_reports_real_duration() -> Result<()> {
         let target = home.join(&name);
         let source = env.repo_file_path(&format!("work/.missing_{i}"));
         std::os::unix::fs::symlink(&source, &target)?;
-        tracking.symlinks.push(dotstate::utils::symlink_manager::TrackedSymlink {
-            target,
-            source,
-            created_at: chrono::Utc::now(),
-            backup: None,
-        });
+        tracking
+            .symlinks
+            .push(dotstate::utils::symlink_manager::TrackedSymlink {
+                target,
+                source,
+                created_at: chrono::Utc::now(),
+                backup: None,
+            });
     }
     env.save_tracking(&tracking)?;
 
@@ -103,21 +105,14 @@ fn doctor_fix_rebuilds_missing_manifest_from_repo_folders() -> Result<()> {
     let report = run_doctor(config, true)?;
 
     // The fix ran: a manifest exists again and knows the profile.
-    assert!(
-        manifest_path.exists(),
-        "the fix must recreate the manifest"
-    );
+    assert!(manifest_path.exists(), "the fix must recreate the manifest");
     let manifest = env.load_manifest()?;
     assert!(manifest.profiles.iter().any(|p| p.name == "work"));
 
     // The missing-manifest report was repaired, not passed as "0 profiles".
     let res = result_for(&report, "manifest").expect("manifest check missing");
     assert_eq!(res.status, ValidationStatus::Pass);
-    assert!(
-        res.message.starts_with("Fixed:"),
-        "got: {}",
-        res.message
-    );
+    assert!(res.message.starts_with("Fixed:"), "got: {}", res.message);
 
     Ok(())
 }
@@ -187,11 +182,7 @@ fn doctor_reports_missing_origin_remote() -> Result<()> {
     let remote = result_for(&report, "git_remote")
         .expect("a git_remote result must exist even when only non-origin remotes are configured");
     assert_eq!(remote.status, ValidationStatus::Warning);
-    assert!(
-        remote.message.contains("origin"),
-        "got: {}",
-        remote.message
-    );
+    assert!(remote.message.contains("origin"), "got: {}", remote.message);
 
     Ok(())
 }
@@ -208,7 +199,10 @@ fn doctor_does_not_report_clean_tree_when_git_fails() -> Result<()> {
 
     // A junk .git directory: is_git_repo() says yes, git commands fail.
     std::fs::create_dir_all(env.repo_path.join(".git"))?;
-    std::fs::write(env.repo_path.join(".git").join("junk"), "not a real git dir")?;
+    std::fs::write(
+        env.repo_path.join(".git").join("junk"),
+        "not a real git dir",
+    )?;
 
     let config = doctor_config(&env, "work", false);
     let report = run_doctor(config, false)?;
@@ -248,8 +242,8 @@ fn doctor_reports_real_file_at_tracked_path_as_not_a_symlink() -> Result<()> {
     let config = doctor_config(&env, "work", false);
     let report = run_doctor(config, false)?;
 
-    let not_symlink =
-        result_for(&report, "not-symlink").expect("a check must name the real file at the tracked path");
+    let not_symlink = result_for(&report, "not-symlink")
+        .expect("a check must name the real file at the tracked path");
     assert_eq!(not_symlink.status, ValidationStatus::Error);
     assert!(
         not_symlink.message.contains(".zshrc"),
