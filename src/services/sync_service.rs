@@ -12,15 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
-/// Result of a sync validation.
-#[derive(Debug)]
-pub struct SyncValidationResult {
-    /// Whether the operation is safe to perform.
-    pub is_safe: bool,
-    /// Error message if not safe.
-    pub error_message: Option<String>,
-}
-
 /// Result of adding a file to sync.
 #[derive(Debug)]
 pub enum AddFileResult {
@@ -865,16 +856,6 @@ impl SyncService {
     // Common File Methods - For files shared across all profiles
     // ============================================================================
 
-    /// Add a file to common. See [`Self::add_file_to_layer`].
-    pub fn add_common_file_to_sync(
-        config: &Config,
-        full_path: &Path,
-        relative_path: &str,
-        backup_enabled: bool,
-    ) -> Result<AddFileResult> {
-        Self::add_file_to_layer(config, full_path, relative_path, "common", backup_enabled)
-    }
-
     /// Remove a file from common. See [`Self::remove_file_from_layer`].
     pub fn remove_common_file_from_sync(
         config: &Config,
@@ -932,20 +913,6 @@ impl SyncService {
             backup_enabled,
         )
         .map(|_| ())
-    }
-
-    /// Get the set of common files.
-    ///
-    /// # Arguments
-    ///
-    /// * `repo_path` - Path to the repository.
-    ///
-    /// # Returns
-    ///
-    /// Set of common file paths.
-    pub fn get_common_files(repo_path: &Path) -> Result<HashSet<String>> {
-        let manifest = ProfileManifest::load_or_backfill(repo_path)?;
-        Ok(manifest.get_common_files().iter().cloned().collect())
     }
 }
 
