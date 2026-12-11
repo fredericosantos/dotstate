@@ -373,24 +373,23 @@ impl ProfileService {
         manifest.rename_profile(old_name, &sanitized_name)?;
         Self::save_manifest(repo_path, &manifest)?;
 
-        // Update symlinks if profile is active
+        // Update symlinks if profile is active. The folder and manifest are
+        // already renamed at this point, but a failed symlink update must still
+        // be reported: returning Ok would tell the user the rename succeeded
+        // while the tracking file still points at the old folder and every
+        // tracked link of the active profile dangles.
         if is_active {
             let mut symlink_mgr =
                 SymlinkManager::new_with_backup(repo_path.to_path_buf(), backup_enabled)?;
 
-            match symlink_mgr.rename_profile(old_name, &sanitized_name) {
-                Ok(ops) => {
-                    let success_count = ops
-                        .iter()
-                        .filter(|op| op.status == OperationStatus::Success)
-                        .count();
-                    info!("Updated {} symlinks for renamed profile", success_count);
-                }
-                Err(e) => {
-                    error!("Failed to update symlinks after rename: {}", e);
-                    // Don't fail the rename, but log the error
-                }
-            }
+            let ops = symlink_mgr
+                .rename_profile(old_name, &sanitized_name)
+                .context("Failed to update symlinks after renaming the profile")?;
+            let success_count = ops
+                .iter()
+                .filter(|op| op.status == OperationStatus::Success)
+                .count();
+            info!("Updated {} symlinks for renamed profile", success_count);
         }
 
         info!(
@@ -649,6 +648,7 @@ impl ProfileService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::symlink_manager::{SymlinkTracking, TrackedSymlink};
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -711,5 +711,151 @@ mod tests {
         let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
         assert!(!manifest.has_profile("work"));
         assert!(manifest.has_profile("main"));
+    }
+
+    /// Points `DOTSTATE_TEST_HOME` / `DOTSTATE_TEST_CONFIG_DIR` at a temp tree
+    /// and restores them on drop. The caller must hold
+    /// [`crate::services::test_env_lock`] while it is alive.
+    struct TestEnv {
+        root: TempDir,
+        old_home: Option<String>,
+        old_config: Option<String>,
+    }
+
+    impl TestEnv {
+        fn set() -> Self {
+            let root = TempDir::new().unwrap();
+            let home = root.path().join("home");
+            let config = root.path().join("config");
+            let repo = root.path().join("repo");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::create_dir_all(&repo).unwrap();
+
+            let old_home = std::env::var("DOTSTATE_TEST_HOME").ok();
+            let old_config = std::env::var("DOTSTATE_TEST_CONFIG_DIR").ok();
+            std::env::set_var("DOTSTATE_TEST_HOME", &home);
+            std::env::set_var("DOTSTATE_TEST_CONFIG_DIR", &config);
+
+            Self {
+                root,
+                old_home,
+                old_config,
+            }
+        }
+
+        fn home(&self) -> PathBuf {
+            self.root.path().join("home")
+        }
+
+        fn config(&self) -> PathBuf {
+            self.root.path().join("config")
+        }
+
+        fn repo(&self) -> PathBuf {
+            self.root.path().join("repo")
+        }
+
+        fn write_tracking(&self, tracking: &SymlinkTracking) {
+            std::fs::write(
+                self.config().join("symlinks.json"),
+                serde_json::to_string(tracking).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            match &self.old_home {
+                Some(v) => std::env::set_var("DOTSTATE_TEST_HOME", v),
+                None => std::env::remove_var("DOTSTATE_TEST_HOME"),
+            }
+            match &self.old_config {
+                Some(v) => std::env::set_var("DOTSTATE_TEST_CONFIG_DIR", v),
+                None => std::env::remove_var("DOTSTATE_TEST_CONFIG_DIR"),
+            }
+        }
+    }
+
+    fn tracked_link(repo: &Path, relative: &str, target: PathBuf) -> SymlinkTracking {
+        SymlinkTracking {
+            version: 1,
+            active_profile: "work".to_string(),
+            symlinks: vec![TrackedSymlink {
+                target,
+                source: repo.join("work").join(relative),
+                created_at: chrono::Utc::now(),
+                backup: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn test_rename_active_profile_fails_when_symlink_update_fails() {
+        let _lock = crate::services::test_env_lock().lock().unwrap();
+        let env = TestEnv::set();
+        let repo = env.repo();
+
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("work".to_string(), None);
+        manifest.save(&repo).unwrap();
+        std::fs::create_dir_all(repo.join("work").join(".config")).unwrap();
+        std::fs::write(repo.join("work").join(".config").join("file"), "data").unwrap();
+
+        // The tracked link's target sits under a path whose parent is a regular
+        // file, so recreating the symlink after the rename fails (ENOTDIR).
+        std::fs::write(env.home().join("blocked"), "not a directory").unwrap();
+        env.write_tracking(&tracked_link(
+            &repo,
+            ".config/file",
+            env.home().join("blocked").join("file"),
+        ));
+
+        let result = ProfileService::rename_profile(&repo, "work", "renamed", true, false);
+
+        assert!(
+            result.is_err(),
+            "a failed symlink update must not be reported as success"
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to update symlinks"));
+    }
+
+    #[test]
+    fn test_rename_active_profile_updates_tracked_symlinks() {
+        let _lock = crate::services::test_env_lock().lock().unwrap();
+        let env = TestEnv::set();
+        let repo = env.repo();
+
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("work".to_string(), None);
+        manifest.save(&repo).unwrap();
+        std::fs::create_dir_all(repo.join("work").join(".config")).unwrap();
+        std::fs::write(repo.join("work").join(".config").join("file"), "data").unwrap();
+
+        let target = env.home().join(".config").join("file");
+        env.write_tracking(&tracked_link(&repo, ".config/file", target.clone()));
+
+        let new_name =
+            ProfileService::rename_profile(&repo, "work", "renamed", true, false).unwrap();
+        assert_eq!(new_name, "renamed");
+
+        // The link points at the renamed folder; tracking and active profile follow.
+        assert_eq!(
+            std::fs::read_link(&target).unwrap(),
+            repo.join("renamed").join(".config").join("file")
+        );
+        let saved: SymlinkTracking = serde_json::from_str(
+            &std::fs::read_to_string(env.config().join("symlinks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.active_profile, "renamed");
+        assert_eq!(
+            saved.symlinks[0].source,
+            repo.join("renamed").join(".config").join("file")
+        );
     }
 }

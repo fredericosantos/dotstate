@@ -380,7 +380,7 @@ mod tests {
     use crate::utils::profile_manifest::{ProfileInfo, ProfileManifest};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
     use tempfile::TempDir;
 
     struct TestPaths {
@@ -417,8 +417,10 @@ mod tests {
     }
 
     fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        // Shared with every other test module that sets the DOTSTATE_TEST_* vars
+        // (see `crate::services::test_env_lock`), so they cannot overwrite each
+        // other's config dir mid-test.
+        crate::services::test_env_lock()
     }
 
     impl Drop for EnvGuard {

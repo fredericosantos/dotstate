@@ -45,3 +45,13 @@ pub use package_service::{
 pub use profile_service::ProfileService;
 pub use storage_setup_service::{StepHandle, StepResult, StorageSetupService};
 pub use sync_service::{AddFileResult, HomeChange, RemoveFileResult, SiblingCopy, SyncService};
+
+/// Serializes unit tests that redirect DotState's path resolution through the
+/// `DOTSTATE_TEST_*` environment variables. Every test module that sets these
+/// variables must hold this lock while it does, or two tests overwrite each
+/// other's config/home directories.
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
