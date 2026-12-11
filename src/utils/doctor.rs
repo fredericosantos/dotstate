@@ -729,22 +729,72 @@ impl Doctor {
                         .find(|l| l.contains("origin") && l.contains("(fetch)"))
                         .and_then(|l| l.split_whitespace().nth(1));
 
-                    if let Some(url) = origin {
-                        // Redact any tokens/credentials from the URL
-                        let safe_url = crate::git::redact_credentials(url);
-                        self.add_result(
-                            "Repository",
-                            "git_remote",
-                            &format!("Remote configured: {safe_url}"),
-                            ValidationStatus::Pass,
-                            None,
-                            None,
-                            start,
-                        );
+                    match origin {
+                        Some(url) => {
+                            // Redact any tokens/credentials from the URL
+                            let safe_url = crate::git::redact_credentials(url);
+                            self.add_result(
+                                "Repository",
+                                "git_remote",
+                                &format!("Remote configured: {safe_url}"),
+                                ValidationStatus::Pass,
+                                None,
+                                None,
+                                start,
+                            );
+                        }
+                        None => {
+                            // Remotes exist but none is named origin: report
+                            // instead of vanishing silently.
+                            let mut names: Vec<String> = Vec::new();
+                            for line in remote_str.lines() {
+                                if let Some(name) = line.split_whitespace().next() {
+                                    if !names.iter().any(|n| n == name) {
+                                        names.push(name.to_string());
+                                    }
+                                }
+                            }
+                            self.add_result(
+                                "Repository",
+                                "git_remote",
+                                &format!(
+                                    "No 'origin' remote configured (remotes: {})",
+                                    names.join(", ")
+                                ),
+                                ValidationStatus::Warning,
+                                None,
+                                Some(vec![
+                                    "Git sync expects a remote named 'origin'".to_string()
+                                ]),
+                                start,
+                            );
+                        }
                     }
                 }
             }
-            _ => {}
+            Ok(output) => {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                self.add_result(
+                    "Repository",
+                    "git_remote",
+                    &format!("Could not check the git remote: {err}"),
+                    ValidationStatus::Warning,
+                    None,
+                    None,
+                    start,
+                );
+            }
+            Err(e) => {
+                self.add_result(
+                    "Repository",
+                    "git_remote",
+                    &format!("Could not run git: {e}"),
+                    ValidationStatus::Warning,
+                    None,
+                    None,
+                    start,
+                );
+            }
         }
 
         Ok(())
@@ -786,43 +836,70 @@ impl Doctor {
             .current_dir(&self.config.repo_path)
             .output();
 
-        if let Ok(output) = output {
-            let status_str = String::from_utf8_lossy(&output.stdout);
-            let changes: Vec<&str> = status_str.lines().collect();
+        // A failing git command yields empty stdout; trusting that would
+        // report a corrupt repo as a clean working tree.
+        let Ok(output) = output else {
+            self.add_result(
+                "Repository",
+                "git_status",
+                "Could not run git status",
+                ValidationStatus::Warning,
+                None,
+                None,
+                start,
+            );
+            return Ok(());
+        };
 
-            if changes.is_empty() {
-                self.add_result(
-                    "Repository",
-                    "git_status",
-                    "Working tree clean",
-                    ValidationStatus::Pass,
-                    None,
-                    None,
-                    start,
-                );
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            self.add_result(
+                "Repository",
+                "git_status",
+                &format!("git status failed: {err}"),
+                ValidationStatus::Warning,
+                None,
+                None,
+                start,
+            );
+            return Ok(());
+        }
+
+        let status_str = String::from_utf8_lossy(&output.stdout);
+        let changes: Vec<&str> = status_str.lines().collect();
+
+        if changes.is_empty() {
+            self.add_result(
+                "Repository",
+                "git_status",
+                "Working tree clean",
+                ValidationStatus::Pass,
+                None,
+                None,
+                start,
+            );
+        } else {
+            let details = if self.options.verbose {
+                Some(
+                    changes
+                        .iter()
+                        .take(5)
+                        .map(std::string::ToString::to_string)
+                        .collect::<Vec<_>>(),
+                )
             } else {
-                let details = if self.options.verbose {
-                    Some(
-                        changes
-                            .iter()
-                            .take(5)
-                            .map(std::string::ToString::to_string)
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    None
-                };
+                None
+            };
 
-                self.add_result(
-                    "Repository",
-                    "git_status",
-                    &format!("{} uncommitted changes", changes.len()),
-                    ValidationStatus::Warning,
-                    None,
-                    details,
-                    start,
-                );
-            }
+            self.add_result(
+                "Repository",
+                "git_status",
+                &format!("{} uncommitted changes", changes.len()),
+                ValidationStatus::Warning,
+                None,
+                details,
+                start,
+            );
         }
 
         Ok(())

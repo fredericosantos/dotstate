@@ -40,6 +40,70 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
     report.results.iter().find(|r| r.check_name == check_name)
 }
 
+/// Finding 11: a repo whose only remote is named something other than
+/// "origin" must still produce a git_remote result, not vanish.
+#[test]
+fn doctor_reports_missing_origin_remote() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_git()
+        .with_env_override()
+        .build()?;
+
+    std::process::Command::new("git")
+        .args(["remote", "add", "upstream", "https://example.com/repo.git"])
+        .current_dir(&env.repo_path)
+        .output()?;
+
+    let config = doctor_config(&env, "work", false);
+    let report = run_doctor(config, false)?;
+
+    let remote = result_for(&report, "git_remote")
+        .expect("a git_remote result must exist even when only non-origin remotes are configured");
+    assert_eq!(remote.status, ValidationStatus::Warning);
+    assert!(
+        remote.message.contains("origin"),
+        "got: {}",
+        remote.message
+    );
+
+    Ok(())
+}
+
+/// Finding 11: a failing `git status` must not pass as "Working tree
+/// clean"; empty stdout from a broken repo is not a clean tree.
+#[test]
+fn doctor_does_not_report_clean_tree_when_git_fails() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_env_override()
+        .build()?;
+
+    // A junk .git directory: is_git_repo() says yes, git commands fail.
+    std::fs::create_dir_all(env.repo_path.join(".git"))?;
+    std::fs::write(env.repo_path.join(".git").join("junk"), "not a real git dir")?;
+
+    let config = doctor_config(&env, "work", false);
+    let report = run_doctor(config, false)?;
+
+    let status = result_for(&report, "git_status")
+        .expect("a git_status result must exist even when git fails");
+    assert_ne!(
+        status.status,
+        ValidationStatus::Pass,
+        "a failing git status must not pass as a clean tree, got: {}",
+        status.message
+    );
+
+    let remote = result_for(&report, "git_remote")
+        .expect("a git_remote result must exist even when git fails");
+    assert_ne!(remote.status, ValidationStatus::Pass);
+
+    Ok(())
+}
+
 /// Finding 10: a real file sitting where a tracked symlink belongs must be
 /// reported as such, not folded into "points to wrong targets" (the
 /// accurate text was only shown with --verbose).
