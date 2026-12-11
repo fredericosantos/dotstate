@@ -125,6 +125,24 @@ impl ProfileService {
             return Err(anyhow::anyhow!("Invalid profile name: {e}"));
         }
 
+        // Validate the inheritance target before touching the filesystem: a
+        // dangling or cyclic parent would make every later resolve_files /
+        // resolve_packages fail for the new profile.
+        if let Some(parent) = inherits.as_deref() {
+            if parent == sanitized_name {
+                return Err(anyhow::anyhow!(
+                    "A profile cannot inherit from itself ('{sanitized_name}')"
+                ));
+            }
+            if !manifest.has_profile(parent) {
+                return Err(anyhow::anyhow!(
+                    "Parent profile '{parent}' not found in manifest"
+                ));
+            }
+            // The parent's own chain must resolve (catches pre-existing cycles).
+            manifest.inheritance_chain(parent)?;
+        }
+
         // Check if profile folder exists but is not in manifest
         let profile_path = repo_path.join(&sanitized_name);
         let folder_exists = profile_path.exists();
@@ -641,6 +659,7 @@ impl ProfileService {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use tempfile::TempDir;
 
     #[test]
     fn test_sanitize_empty_name() {
@@ -657,5 +676,47 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Cannot delete active profile"));
+    }
+
+    #[test]
+    fn test_create_profile_rejects_dangling_parent() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+
+        let result =
+            ProfileService::create_profile(repo, "child", None, Some("ghost".to_string()), None);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("ghost"), "{msg}");
+        // Refused before touching the filesystem.
+        assert!(!repo.join("child").exists());
+        assert!(!ProfileManifest::manifest_path(repo).exists());
+    }
+
+    #[test]
+    fn test_create_profile_rejects_self_parent() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+
+        let result =
+            ProfileService::create_profile(repo, "child", None, Some("child".to_string()), None);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("itself"));
+        assert!(!repo.join("child").exists());
+    }
+
+    #[test]
+    fn test_create_profile_with_valid_parent_works() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+
+        ProfileService::create_profile(repo, "base", None, None, None).unwrap();
+        ProfileService::create_profile(repo, "child", None, Some("base".to_string()), None)
+            .unwrap();
+
+        let manifest = ProfileManifest::load(repo).unwrap();
+        let child = manifest.profiles.iter().find(|p| p.name == "child").unwrap();
+        assert_eq!(child.inherits.as_deref(), Some("base"));
+        manifest.validate_inheritance().unwrap();
     }
 }
