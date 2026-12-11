@@ -61,8 +61,10 @@ import DocsLayout from '../layouts/DocsLayout.astro';
 
     <h2 class="reveal">On another machine</h2>
     <p class="reveal">Install dotstate there, then:</p>
-<pre class="reveal"><code><span class="p">$</span> dotstate
-<span class="c"># Choose "Use my own repository" and paste the same clone URL.</span>
+<pre class="reveal"><code><span class="c"># Clone the repo here first:</span>
+<span class="p">$</span> git clone git@github.com:you/dotfiles.git ~/.config/dotstate/storage
+<span class="p">$</span> dotstate
+<span class="c"># Choose "Use my own repository" and paste that path.</span>
 <span class="p">$</span> dotstate activate
 <span class="c">→ linked 6 files for profile "personal"</span></code></pre>
     <p class="reveal">Your dotfiles appear at the paths they expect to live at, as symlinks into the repo. Edits on either machine flow through <code>sync</code>.</p>
