@@ -983,6 +983,58 @@ impl GitManager {
         Ok(())
     }
 
+    /// Check whether a remote has a given branch (like `git ls-remote --heads`).
+    ///
+    /// Used to tell a brand-new empty remote (no branches yet) apart from a
+    /// real failure when a pre-push pull could not fetch the branch.
+    pub fn remote_has_branch(
+        &self,
+        remote_name: &str,
+        branch: &str,
+        token: Option<&str>,
+    ) -> Result<bool> {
+        let remote_url = self.get_remote_url(remote_name)?;
+
+        // Use system git for SSH URLs (libssh2 has compatibility issues with
+        // some SSH agents, matching the fetch/push paths).
+        if is_ssh_url(&remote_url) {
+            let output = Command::new("git")
+                .args(["ls-remote", "--heads", remote_name, branch])
+                .current_dir(self.repo_workdir()?)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .context("Failed to run 'git ls-remote'. Is git installed?")?;
+            if !output.status.success() {
+                anyhow::bail!(
+                    "Failed to list remote branches from '{}': {}",
+                    remote_name,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            return Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty());
+        }
+
+        let mut remote = self
+            .repo
+            .find_remote(remote_name)
+            .with_context(|| format!("Remote '{remote_name}' not found"))?;
+
+        let mut callbacks = RemoteCallbacks::new();
+        let token_to_use = token
+            .map(std::string::ToString::to_string)
+            .or_else(|| Self::extract_token_from_url(&remote_url));
+        Self::setup_credentials(&mut callbacks, token_to_use);
+
+        // Connect first (with credentials), then read the advertised refs:
+        // that is the libgit2 equivalent of `git ls-remote --heads`.
+        let connection = remote.connect_auth(git2::Direction::Fetch, Some(callbacks), None)?;
+        let heads = connection.list()?;
+        let wanted = format!("refs/heads/{branch}");
+        Ok(heads.iter().any(|head| head.name() == wanted.as_str()))
+    }
+
     /// Pull changes from remote with rebase (instead of merge)
     /// Returns the number of commits pulled from remote
     pub fn pull_with_rebase(
@@ -2552,5 +2604,61 @@ mod tests {
         // Test without ~
         let no_expand = expand_path("/absolute/path");
         assert_eq!(no_expand, std::path::PathBuf::from("/absolute/path"));
+    }
+
+    /// Run a git command in `dir`; fail the test if it errors.
+    fn git_cmd(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git should run");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn test_remote_has_branch() {
+        let tmp = TempDir::new().unwrap();
+
+        // Empty bare remote: no branches at all.
+        let remote = tmp.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git_cmd(&remote, &["init", "--bare", "-b", "main"]);
+
+        let work = tmp.path().join("work");
+        let mgr = GitManager::open_or_init(&work).unwrap();
+        mgr.repo()
+            .remote("origin", remote.to_str().unwrap())
+            .unwrap();
+
+        assert!(
+            !mgr.remote_has_branch("origin", "main", None).unwrap(),
+            "an empty remote has no branches"
+        );
+
+        // Seed the remote with a `main` branch.
+        let seed = tmp.path().join("seed");
+        git_cmd(tmp.path(), &["clone", remote.to_str().unwrap(), "seed"]);
+        git_cmd(&seed, &["config", "user.name", "Test"]);
+        git_cmd(&seed, &["config", "user.email", "test@example.com"]);
+        git_cmd(&seed, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::write(seed.join("a.txt"), "a\n").unwrap();
+        git_cmd(&seed, &["add", "."]);
+        git_cmd(&seed, &["commit", "-m", "seed"]);
+        git_cmd(&seed, &["push", "-u", "origin", "main"]);
+
+        assert!(
+            mgr.remote_has_branch("origin", "main", None).unwrap(),
+            "the seeded branch must be visible"
+        );
+        assert!(
+            !mgr.remote_has_branch("origin", "other", None).unwrap(),
+            "a branch the remote does not have must not match"
+        );
     }
 }

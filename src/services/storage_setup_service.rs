@@ -431,15 +431,10 @@ impl StorageSetupService {
             .get_current_branch()
             .unwrap_or_else(|| default_branch.to_string());
 
-        // Before pushing, fetch and merge any remote commits
-        if let Err(e) = git_mgr.pull("origin", &current_branch, Some(token)) {
-            info!(
-                "Could not pull from remote (this is normal for new repos): {}",
-                e
-            );
-        } else {
-            info!("Successfully pulled from remote before pushing");
-        }
+        // Before pushing, integrate any remote commits. A brand-new remote
+        // has no branch yet (expected); anything else must not be pushed
+        // over.
+        Self::sync_remote_before_push(&git_mgr, &current_branch, Some(token))?;
 
         git_mgr
             .push("origin", &current_branch, Some(token))
@@ -455,6 +450,44 @@ impl StorageSetupService {
         }
 
         Ok(default_profile_name)
+    }
+
+    /// Integrate remote commits before the setup push.
+    ///
+    /// Uses rebase, like every other sync path. A brand-new repository has
+    /// no branch on the remote yet, so the pull fails there — that failure
+    /// is expected and the push may proceed to create the branch. Any other
+    /// pull failure means the remote holds commits that cannot be
+    /// integrated: fail the step instead of pushing over them.
+    fn sync_remote_before_push(
+        git_mgr: &GitManager,
+        branch: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
+        match git_mgr.pull_with_rebase("origin", branch, token) {
+            Ok(count) => {
+                info!("Integrated {count} remote commit(s) before pushing");
+                Ok(())
+            }
+            Err(e) => {
+                // Only a remote without this branch makes a pull failure
+                // expected: a brand-new repository.
+                if git_mgr.remote_has_branch("origin", branch, token)? {
+                    Err(anyhow::anyhow!(
+                        "Failed to integrate remote changes before pushing: {e:#}\n\n\
+                         The remote branch '{branch}' holds commits that conflict with \
+                         or diverge from the local repository. Resolve them, or empty \
+                         the remote branch, then run setup again."
+                    ))
+                } else {
+                    info!(
+                        "Remote has no '{branch}' branch yet (new repository); \
+                         skipping the pull before pushing: {e}"
+                    );
+                    Ok(())
+                }
+            }
+        }
     }
 
     /// Handle the `DiscoveringProfiles` step
@@ -796,5 +829,93 @@ mod tests {
             Some(&setup_data(true)),
             GitHubSetupStep::Complete
         ));
+    }
+
+    /// Run a git command in `dir`; fail the test if it errors.
+    fn git_cmd(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git should run");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Creates an empty bare remote and returns its path.
+    fn empty_bare_remote(base: &Path, name: &str) -> std::path::PathBuf {
+        let remote = base.join(name);
+        std::fs::create_dir_all(&remote).unwrap();
+        git_cmd(&remote, &["init", "--bare", "-b", "main"]);
+        remote
+    }
+
+    /// A brand-new repository: the remote has no branch yet, so the pull
+    /// fails — that failure is expected and the step must proceed so the
+    /// push can create the branch.
+    #[test]
+    fn test_sync_remote_before_push_empty_remote_proceeds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let remote = empty_bare_remote(tmp.path(), "remote.git");
+
+        let path = tmp.path().join("storage");
+        let mgr = GitManager::open_or_init(&path).unwrap();
+        std::fs::write(path.join("README.md"), "# init\n").unwrap();
+        mgr.commit_all("Initial commit").unwrap();
+        mgr.repo()
+            .remote("origin", remote.to_str().unwrap())
+            .unwrap();
+
+        StorageSetupService::sync_remote_before_push(&mgr, "main", None)
+            .expect("an empty remote must not fail the step");
+    }
+
+    /// A remote branch that cannot be integrated (unrelated histories here)
+    /// must fail the step instead of being logged as "normal" and pushed
+    /// over, and it must leave no rebase or merge state behind.
+    #[test]
+    fn test_sync_remote_before_push_incompatible_remote_fails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let remote = empty_bare_remote(tmp.path(), "remote.git");
+
+        // Seed the remote with an unrelated commit.
+        let seed = tmp.path().join("seed");
+        git_cmd(tmp.path(), &["clone", remote.to_str().unwrap(), "seed"]);
+        git_cmd(&seed, &["config", "user.name", "Test"]);
+        git_cmd(&seed, &["config", "user.email", "test@example.com"]);
+        git_cmd(&seed, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::write(seed.join("remote.txt"), "remote\n").unwrap();
+        git_cmd(&seed, &["add", "."]);
+        git_cmd(&seed, &["commit", "-m", "remote commit"]);
+        git_cmd(&seed, &["push", "-u", "origin", "main"]);
+
+        // Local repo with its own unrelated history.
+        let path = tmp.path().join("storage");
+        let mgr = GitManager::open_or_init(&path).unwrap();
+        std::fs::write(path.join("README.md"), "# local\n").unwrap();
+        mgr.commit_all("Initial commit").unwrap();
+        mgr.repo()
+            .remote("origin", remote.to_str().unwrap())
+            .unwrap();
+
+        let result = StorageSetupService::sync_remote_before_push(&mgr, "main", None);
+        assert!(
+            result.is_err(),
+            "a remote that cannot be integrated must fail the step"
+        );
+
+        // No rebase or merge state may remain in the repo.
+        assert!(
+            mgr.repo().find_reference("MERGE_HEAD").is_err(),
+            "no merge state may remain"
+        );
+        assert!(
+            !path.join(".git/rebase-merge").exists() && !path.join(".git/rebase-apply").exists(),
+            "no rebase state may remain"
+        );
     }
 }
