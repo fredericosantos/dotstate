@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 
 /// Current version of the config file format.
 /// Increment this when making breaking changes to the schema.
+///
+/// A build refuses to load a config whose version is newer than this value
+/// (see `load_or_create`), because serde would silently drop any fields it
+/// does not know about on the next save.
 const CURRENT_VERSION: u32 = 1;
 
 /// Repository setup mode
@@ -171,6 +175,8 @@ impl Config {
     /// Load configuration from file or create default
     /// If config doesn't exist, attempts to discover profiles from the repo manifest
     /// Automatically migrates old config versions to the current version.
+    /// Fails if the file was written by a newer build (version > current), so
+    /// a later save cannot silently drop unknown fields.
     pub fn load_or_create(config_path: &Path) -> Result<Self> {
         if config_path.exists() {
             tracing::debug!("Loading config from: {:?}", config_path);
@@ -178,6 +184,17 @@ impl Config {
                 .with_context(|| format!("Failed to read config file: {config_path:?}"))?;
             let mut config: Config =
                 toml::from_str(&content).with_context(|| "Failed to parse config file")?;
+
+            // Refuse configs written by a newer build: loading them would drop
+            // unknown fields on the next save. Mirrors ProfileManifest::load.
+            if config.version > CURRENT_VERSION {
+                anyhow::bail!(
+                    "Config file {config_path:?} has version {}, but this build of DotState \
+                     only supports up to version {CURRENT_VERSION}. It was written by a newer \
+                     DotState; saving would silently drop data. Upgrade DotState to continue.",
+                    config.version
+                );
+            }
 
             // Migrate if needed
             if config.version < CURRENT_VERSION {
@@ -633,6 +650,34 @@ custom_files = []
     fn test_new_config_has_current_version() {
         let config = Config::default();
         assert_eq!(config.version, 1);
+    }
+
+    #[test]
+    fn test_newer_config_version_is_rejected_and_not_overwritten() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.toml");
+        let repo_path = temp_dir.path().join("repo");
+
+        // A config written by a future build: newer version plus a field this
+        // build does not know.
+        let newer = format!(
+            r#"
+version = {}
+active_profile = "test"
+repo_path = "{}"
+future_field = "keep me"
+"#,
+            CURRENT_VERSION + 1,
+            repo_path.display()
+        );
+        std::fs::write(&config_path, &newer).unwrap();
+
+        // Load must refuse with a clear error...
+        let err = Config::load_or_create(&config_path).unwrap_err().to_string();
+        assert!(err.contains("newer DotState"), "unexpected error: {err}");
+
+        // ...and leave the file untouched (no save may drop the unknown field).
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), newer);
     }
 
     #[test]
