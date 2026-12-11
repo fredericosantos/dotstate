@@ -65,6 +65,8 @@ Before releasing, check if documentation or website needs updates:
 
    To verify website changes: `cd website && npm run build && npm run preview`
 
+   **Changelog page:** `website/src/pages/changelog.astro` has a `NOTES_VERSION` constant and a "current" block. After the version bump (Step 5) the website build FAILS until `NOTES_VERSION` equals the new `Cargo.toml` version and the current block holds the new release notes from `CHANGELOG.md`. Update both together.
+
 3. **CLAUDE.md**: If architecture changed, does the dev guide need updates?
 
 If documentation updates are needed, ask the user if they want to:

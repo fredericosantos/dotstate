@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Docs**: README and website match the code again: storage setup takes a local clone, keymap overrides use `[[keymap.overrides]]`, exit codes, package check/install output, theme count, `move` and `--profile`, and common packages. The changelog page fails the website build when its notes do not match the `Cargo.toml` version.
+- **Files**: The TUI file list follows layer priority (a profile's own or inherited copy wins over common). `remove` and `move` keep the user's backup setting when they relink a home file. `move` refuses when the stored copy is missing, before the manifest changes. Folder copies count as identical only when their contents match. A sibling profile that tracks a file but has no copy on this disk now blocks a move to common, named, instead of being cleaned up silently. `remove` keeps the `custom_files` entry and names the layers that still track the file.
 - **Files**: `add` no longer deletes a file that is inside a home folder linking into the dotfiles repo (that file is already the stored copy). It refuses and says to track the folder. `add` of a folder that already links to its stored copy now records it without copying.
 - **Files**: Adding a folder now replaces the entries of files inside it that the same layer tracks, instead of refusing. Their links become real files first, so nothing is lost when the folder is stored.
 - **Files**: A folder and a file inside it can no longer be tracked in different layers (`add` and `move` refuse). The error names each file, the layer that tracks it and the folder, and gives the `dotstate remove` command that clears it.
