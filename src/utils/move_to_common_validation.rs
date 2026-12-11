@@ -13,11 +13,7 @@ use std::path::{Path, PathBuf};
 /// Type of conflict detected when moving to common
 #[derive(Debug, Clone)]
 pub enum MoveToCommonConflict {
-    /// Same file path exists in another profile with identical content.
-    ///
-    /// Also covers the case where the other profile lists the path in its
-    /// manifest but the file is absent on disk: there is nothing to compare
-    /// and nothing to lose, and the cleanup removes the stale entry.
+    /// Same file path exists in another profile with identical content
     SameContentInProfile { profile_name: String },
     /// Same file path exists in another profile with different content
     DifferentContentInProfile {
@@ -25,6 +21,11 @@ pub enum MoveToCommonConflict {
         /// Size difference if any (for display purposes)
         size_diff: Option<(u64, u64)>,
     },
+    /// The file is tracked in another profile but has no copy on this disk
+    /// (synced on another machine, or deleted by hand). Dropping the entry
+    /// would silently lose a copy that exists somewhere, so it needs a
+    /// named confirmation like different content.
+    MissingCopyInProfile { profile_name: String },
     /// Path hierarchy conflict - the file being moved is a parent/child of a path in another profile
     PathHierarchyConflict {
         profile_name: String,
@@ -43,13 +44,7 @@ pub struct MoveToCommonValidation {
     pub conflicts: Vec<MoveToCommonConflict>,
     /// Whether all conflicts are auto-resolvable (same content)
     pub all_auto_resolvable: bool,
-    /// Profiles that would need cleanup if the user proceeds.
-    ///
-    /// Validation fills this with same-content (auto-resolvable) profiles
-    /// only. Consumers extend it: on Confirm/force the TUI also appends the
-    /// `DifferentContentInProfile` profiles, because the deletion of those
-    /// copies is the intended (user-warned) outcome. Do not read this field
-    /// at face value as "same content only".
+    /// Profiles that would need cleanup if user proceeds (same content only)
     pub profiles_to_cleanup: Vec<String>,
 }
 
@@ -161,13 +156,10 @@ pub fn validate_move_to_common(
                     }
                 }
             } else {
-                // Manifest entry with no file on disk. No content
-                // comparison happens: there is nothing to compare and
-                // nothing to lose. Report it as SameContentInProfile (the
-                // cleanup removes the stale manifest entry, which is the
-                // repair) - the variant doc states this case explicitly.
-                profiles_to_cleanup.push(profile.name.clone());
-                conflicts.push(MoveToCommonConflict::SameContentInProfile {
+                // Tracked in the manifest but no copy on this disk: dropping
+                // the entry could lose a copy that exists on another machine,
+                // so this is a blocking, named conflict — never auto-cleaned.
+                conflicts.push(MoveToCommonConflict::MissingCopyInProfile {
                     profile_name: profile.name.clone(),
                 });
             }
@@ -189,6 +181,7 @@ pub fn validate_move_to_common(
         matches!(
             c,
             MoveToCommonConflict::DifferentContentInProfile { .. }
+                | MoveToCommonConflict::MissingCopyInProfile { .. }
                 | MoveToCommonConflict::PathHierarchyConflict { .. }
         )
     });
@@ -205,10 +198,12 @@ pub fn validate_move_to_common(
     })
 }
 
-/// Compare file contents between two paths
+/// Compare the content of two paths.
 ///
-/// Returns true if files have identical content, false otherwise.
-/// Handles both regular files and directories (for directories, checks if they're identical).
+/// Returns true if they are identical: regular files are compared byte for
+/// byte; directories must have the same set of entry names and every pair of
+/// entries must match recursively. An entry that cannot be read counts as
+/// not identical.
 pub(crate) fn files_have_same_content(path1: &Path, path2: &Path) -> Result<bool> {
     let meta1 = fs::metadata(path1).context("Failed to read source file metadata")?;
     let meta2 = fs::metadata(path2).context("Failed to read target file metadata")?;
@@ -230,82 +225,37 @@ pub(crate) fn files_have_same_content(path1: &Path, path2: &Path) -> Result<bool
         return Ok(content1 == content2);
     }
 
-    // For directories, compare contents recursively: identical entry names
-    // are not enough. A "same content" verdict drives automatic deletion of
-    // the other profile's stored copy, so it must hold down to the bytes.
-    let entries1: HashSet<String> = fs::read_dir(path1)
-        .context("Failed to read source directory")?
-        .filter_map(std::result::Result::ok)
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-
-    let entries2: HashSet<String> = fs::read_dir(path2)
-        .context("Failed to read target directory")?
-        .filter_map(std::result::Result::ok)
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-
-    if entries1 != entries2 {
+    // For directories: the entry-name sets must match, then every pair of
+    // entries must match too. A directory we cannot read counts as different,
+    // never as identical.
+    let names1 = match entry_names(path1) {
+        Some(n) => n,
+        None => return Ok(false),
+    };
+    let names2 = match entry_names(path2) {
+        Some(n) => n,
+        None => return Ok(false),
+    };
+    if names1 != names2 {
         return Ok(false);
     }
 
-    for name in &entries1 {
-        if !dir_entries_same(&path1.join(name), &path2.join(name))? {
+    for name in names1 {
+        if !files_have_same_content(&path1.join(&name), &path2.join(&name)).unwrap_or(false) {
             return Ok(false);
         }
     }
-
     Ok(true)
 }
 
-/// Compare two directory entries recursively.
-///
-/// Symlinks are compared by their link target (never followed, so a cycle
-/// inside the tree cannot recurse); directories entry by entry; regular
-/// files by size and bytes.
-fn dir_entries_same(path1: &Path, path2: &Path) -> Result<bool> {
-    let meta1 = fs::symlink_metadata(path1).context("Failed to read entry metadata")?;
-    let meta2 = fs::symlink_metadata(path2).context("Failed to read entry metadata")?;
-
-    if meta1.file_type().is_symlink() || meta2.file_type().is_symlink() {
-        if meta1.file_type() != meta2.file_type() {
-            return Ok(false);
-        }
-        let target1 = fs::read_link(path1)?;
-        let target2 = fs::read_link(path2)?;
-        return Ok(target1 == target2);
+/// The entry names of a directory, or `None` if it cannot be read.
+fn entry_names(path: &Path) -> Option<HashSet<String>> {
+    let dir = fs::read_dir(path).ok()?;
+    let mut names = HashSet::new();
+    for entry in dir.filter_map(std::result::Result::ok) {
+        names.insert(entry.file_name().to_string_lossy().to_string());
     }
-
-    if meta1.is_dir() != meta2.is_dir() {
-        return Ok(false);
-    }
-
-    if meta1.is_dir() {
-        let names1: HashSet<String> = fs::read_dir(path1)?
-            .filter_map(std::result::Result::ok)
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
-        let names2: HashSet<String> = fs::read_dir(path2)?
-            .filter_map(std::result::Result::ok)
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
-        if names1 != names2 {
-            return Ok(false);
-        }
-        for name in &names1 {
-            if !dir_entries_same(&path1.join(name), &path2.join(name))? {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-
-    if meta1.len() != meta2.len() {
-        return Ok(false);
-    }
-    let content1 = fs::read(path1)?;
-    let content2 = fs::read(path2)?;
-    Ok(content1 == content2)
+    Some(names)
 }
 
 /// Check for path hierarchy conflicts
@@ -410,6 +360,30 @@ mod tests {
         fs::write(&file2, b"content two").unwrap();
 
         assert!(!files_have_same_content(&file1, &file2).unwrap());
+    }
+
+    #[test]
+    fn test_directories_compare_contents_not_just_entry_names() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("d1");
+        let dir2 = temp_dir.path().join("d2");
+        fs::create_dir_all(dir1.join("sub")).unwrap();
+        fs::create_dir_all(dir2.join("sub")).unwrap();
+        fs::write(dir1.join("a.txt"), b"same").unwrap();
+        fs::write(dir2.join("a.txt"), b"same").unwrap();
+        fs::write(dir1.join("sub/b.txt"), b"one").unwrap();
+        fs::write(dir2.join("sub/b.txt"), b"two").unwrap();
+
+        // Same entry names, different nested contents: not identical.
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
+
+        // Make the contents identical: now they are.
+        fs::write(dir2.join("sub/b.txt"), b"one").unwrap();
+        assert!(files_have_same_content(&dir1, &dir2).unwrap());
+
+        // An entry only one side has: different.
+        fs::create_dir(dir1.join("extra")).unwrap();
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
     }
 
     #[test]
@@ -640,6 +614,45 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_move_to_common_missing_copy_is_blocking() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path();
+
+        // profile_a has the file; profile_b tracks it but has no copy on
+        // this disk (synced on another machine, or deleted by hand).
+        let profile_a = repo_path.join("profile_a");
+        let profile_b = repo_path.join("profile_b");
+        fs::create_dir_all(&profile_a).unwrap();
+        fs::create_dir_all(&profile_b).unwrap();
+        fs::write(profile_a.join(".tmux.conf"), b"profile a content").unwrap();
+
+        let mut manifest = crate::utils::ProfileManifest::default();
+        manifest.add_profile("profile_a".to_string(), None);
+        manifest.add_profile("profile_b".to_string(), None);
+        manifest
+            .update_synced_files("profile_a", vec![".tmux.conf".to_string()])
+            .unwrap();
+        manifest
+            .update_synced_files("profile_b", vec![".tmux.conf".to_string()])
+            .unwrap();
+        manifest.save(repo_path).unwrap();
+
+        let result = validate_move_to_common(repo_path, "profile_a", ".tmux.conf").unwrap();
+
+        // Dropping an entry with no local copy can lose a copy that exists
+        // elsewhere: blocking, named explicitly, never auto-cleaned.
+        assert!(!result.can_proceed);
+        assert_eq!(result.conflicts.len(), 1);
+        assert!(matches!(
+            result.conflicts[0],
+            MoveToCommonConflict::MissingCopyInProfile { ref profile_name }
+                if profile_name == "profile_b"
+        ));
+        assert_eq!(result.profiles_to_cleanup.len(), 0);
+        assert!(!result.all_auto_resolvable);
+    }
+
+    #[test]
     fn test_validate_move_to_common_directory_same_names_different_content() {
         // Directories with identical entry names but different file contents
         // must block the move: an auto-resolved "same content" verdict would
@@ -653,11 +666,7 @@ mod tests {
         fs::create_dir_all(profile_b.join(".config")).unwrap();
 
         fs::write(profile_a.join(".config").join("settings.json"), b"a").unwrap();
-        fs::write(
-            profile_b.join(".config").join("settings.json"),
-            b"different",
-        )
-        .unwrap();
+        fs::write(profile_b.join(".config").join("settings.json"), b"different").unwrap();
 
         let mut manifest = crate::utils::ProfileManifest::default();
         manifest.add_profile("profile_a".to_string(), None);

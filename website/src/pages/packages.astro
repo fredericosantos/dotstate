@@ -18,7 +18,9 @@ import DocsLayout from '../layouts/DocsLayout.astro';
     <p class="reveal">
         A package is a tuple: a <strong>name</strong>, a <strong>manager</strong> (how to install it), and optionally a
         <strong>binary name</strong> (how to detect it, if different from the package name — e.g. Homebrew's <code>ripgrep</code> ships <code>rg</code>).
-        Each profile keeps its own list. <a href="/profiles">Inheritance</a> applies: a child profile automatically
+        Each profile keeps its own list, and a shared <code>common</code> list applies to every profile — any
+        <code>packages</code> command takes <code>--common</code> to work on that list instead of a profile's.
+        <a href="/profiles">Inheritance</a> applies: a child profile automatically
         includes its parent's packages.
     </p>
 
@@ -27,7 +29,7 @@ import DocsLayout from '../layouts/DocsLayout.astro';
         <div class="card"><div class="ico">◐</div><h3>Homebrew</h3><p>macOS and Linux. <code>brew</code> must be on the <code>$PATH</code>.</p></div>
         <div class="card"><div class="ico">◒</div><h3>Cargo</h3><p>Rust packages from crates.io. <code>cargo install &lt;pkg&gt;</code>.</p></div>
         <div class="card"><div class="ico">◓</div><h3>npm</h3><p>Global npm packages. <code>npm install -g &lt;pkg&gt;</code>.</p></div>
-        <div class="card"><div class="ico">◑</div><h3>pip</h3><p>Python packages. <code>pip install --user &lt;pkg&gt;</code>.</p></div>
+        <div class="card"><div class="ico">◑</div><h3>pip</h3><p>Python packages. <code>pip install &lt;pkg&gt;</code>.</p></div>
         <div class="card"><div class="ico">◈</div><h3>apt · dnf · pacman</h3><p>System packages on common Linux distributions.</p></div>
         <div class="card"><div class="ico">◇</div><h3>Custom</h3><p>Any shell command. Use for tools with bespoke installers (<code>mise</code>, <code>rustup</code>, <code>nvm</code>, …).</p></div>
     </div>
@@ -45,16 +47,22 @@ import DocsLayout from '../layouts/DocsLayout.astro';
     <h2 class="reveal">Checking what's <span class="moss">missing</span></h2>
     <p class="reveal">On a fresh machine, check everything the current profile expects:</p>
 <pre class="reveal"><code><span class="p">$</span> dotstate packages check
-<span class="c">→ brew  · ripgrep (rg)     ✓ installed</span>
-<span class="c">→ cargo · eza              ✗ missing</span>
-<span class="c">→ npm   · prettier         ✓ installed</span>
-<span class="c">→ 1 package missing.</span></code></pre>
+<span class="c">Checking packages for profile 'personal'...</span>
+
+<span class="c">  ripgrep     brew    ✓ installed</span>
+<span class="c">  eza         cargo   ✗ not installed</span>
+<span class="c">  prettier    npm     ✓ installed</span>
+
+<span class="c">2 of 3 packages installed (1 missing)</span></code></pre>
 
     <h2 class="reveal">Installing in bulk</h2>
     <p class="reveal"><code>install</code> only touches packages that are actually missing — it's safe to run repeatedly.</p>
 <pre class="reveal"><code><span class="p">$</span> dotstate packages install
-<span class="c">→ cargo install eza</span>
-<span class="c">→ done · 1 package installed.</span></code></pre>
+<span class="c">Installing 1 missing package(s)...</span>
+
+<span class="c">  ✓ eza (cargo)</span>
+
+<span class="c">✓ 1 package(s) installed</span></code></pre>
 
     <h2 class="reveal">Custom packages</h2>
     <p class="reveal">When a tool doesn't fit a standard manager, register a custom package with its own install command and a detection command:</p>
@@ -62,11 +70,13 @@ import DocsLayout from '../layouts/DocsLayout.astro';
     -n mise -m custom <span class="k">\</span>
     --install-command  "curl https://mise.run | sh" <span class="k">\</span>
     --existence-check  "command -v mise"</code></pre>
-    <p class="reveal">The existence check is anything that exits <code>0</code> when the tool is present. The install command is run in a subshell — <strong>not</strong> interpreted by your login shell — so there's no shell-injection surface.</p>
+    <p class="reveal">The existence check is anything that exits <code>0</code> when the tool is present. The install command runs through <code>sh -c</code> — not your login shell — so it executes verbatim: register only custom packages whose commands you trust.</p>
 
     <blockquote class="reveal">
-        <strong>Security note.</strong> dotstate never runs install commands automatically. You explicitly opt in by running
-        <code>dotstate packages install</code>. Before install, the exact commands that will run are printed, and you can cancel.
+        <strong>Security note.</strong> dotstate never runs install commands automatically. You opt in explicitly: the
+        TUI asks first, with a list of the missing package names, and the CLI installs whatever it reports as missing
+        when you run <code>dotstate packages install</code> — no prompt and no command preview, so review the list
+        with <code>dotstate packages check</code> before you run it.
     </blockquote>
 
     <h2 class="reveal">Next</h2>

@@ -179,15 +179,17 @@ fn e2e_remove_file_restores_and_untracks() -> Result<()> {
     let config = env.load_config()?;
 
     // When: remove file from sync using REAL service
-    let result = SyncService::remove_file_from_sync(&config, ".zshrc")?;
+    let result = SyncService::remove_file_from_sync(&config, ".zshrc", false)?;
 
-    // Then: success
+    // Then: success, and the home path got the content back as a regular file
     assert!(
         matches!(
             result,
-            dotstate::services::sync_service::RemoveFileResult::Success
+            dotstate::services::sync_service::RemoveFileResult::Success(
+                dotstate::services::HomeChange::Restored
+            )
         ),
-        "Expected Success, got {:?}",
+        "Expected Success(Restored), got {:?}",
         result
     );
 
@@ -220,7 +222,7 @@ fn e2e_remove_not_synced_file_returns_not_synced() -> Result<()> {
     let config = env.load_config()?;
 
     // When: try to remove file that's not synced
-    let result = SyncService::remove_file_from_sync(&config, ".nonexistent")?;
+    let result = SyncService::remove_file_from_sync(&config, ".nonexistent", false)?;
 
     // Then: returns NotSynced
     assert!(
@@ -262,10 +264,12 @@ fn e2e_add_then_remove_then_add_again() -> Result<()> {
     env.assert_file_tracked(".testrc");
 
     // Step 2: Remove file
-    let result = SyncService::remove_file_from_sync(&config, ".testrc")?;
+    let result = SyncService::remove_file_from_sync(&config, ".testrc", false)?;
     assert!(matches!(
         result,
-        dotstate::services::sync_service::RemoveFileResult::Success
+        dotstate::services::sync_service::RemoveFileResult::Success(
+            dotstate::services::HomeChange::Restored
+        )
     ));
     env.assert_no_symlink(".testrc");
     env.assert_file_not_tracked(".testrc");

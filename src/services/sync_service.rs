@@ -8,18 +8,9 @@ use crate::config::Config;
 use crate::file_manager::{copy_dir_all, Dotfile, FileManager};
 use crate::utils::{get_home_dir, sync_validation, ProfileManifest, SymlinkManager};
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
-
-/// Result of a sync validation.
-#[derive(Debug)]
-pub struct SyncValidationResult {
-    /// Whether the operation is safe to perform.
-    pub is_safe: bool,
-    /// Error message if not safe.
-    pub error_message: Option<String>,
-}
 
 /// Result of adding a file to sync.
 #[derive(Debug)]
@@ -35,8 +26,10 @@ pub enum AddFileResult {
 /// Result of removing a file from sync.
 #[derive(Debug)]
 pub enum RemoveFileResult {
-    /// File was successfully removed from sync.
-    Success,
+    /// File was removed; carries what happened to the home path, so the UI
+    /// can keep the entry's sync state right when the removal fell back to
+    /// another layer instead of untracking it.
+    Success(HomeChange),
     /// File was not synced, no action taken.
     NotSynced,
 }
@@ -144,10 +137,19 @@ impl SyncService {
     }
 
     /// Remove a file from the active profile. See [`Self::remove_file_from_layer`].
-    pub fn remove_file_from_sync(config: &Config, relative_path: &str) -> Result<RemoveFileResult> {
+    pub fn remove_file_from_sync(
+        config: &Config,
+        relative_path: &str,
+        backup_enabled: bool,
+    ) -> Result<RemoveFileResult> {
         Ok(
-            match Self::remove_file_from_layer(config, relative_path, &config.active_profile)? {
-                Some(_) => RemoveFileResult::Success,
+            match Self::remove_file_from_layer(
+                config,
+                relative_path,
+                &config.active_profile,
+                backup_enabled,
+            )? {
+                Some(change) => RemoveFileResult::Success(change),
                 None => RemoveFileResult::NotSynced,
             },
         )
@@ -318,13 +320,16 @@ impl SyncService {
     /// Deletes the stored copy and the manifest entry. If that copy was the
     /// one the home path linked to, the home path falls back to the next
     /// layer's copy, or gets the content back as a regular file when no other
-    /// layer in the active chain has it.
+    /// layer in the active chain has it. When the fallback replaces something
+    /// at the home path, `backup_enabled` decides whether it is backed up
+    /// first, as in [`Self::add_file_to_layer`].
     ///
     /// Returns `None` when the layer does not track the file.
     pub fn remove_file_from_layer(
         config: &Config,
         relative_path: &str,
         layer: &str,
+        backup_enabled: bool,
     ) -> Result<Option<HomeChange>> {
         let repo_path = &config.repo_path;
         let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
@@ -349,7 +354,13 @@ impl SyncService {
         let change = if leaving.is_some() {
             HomeChange::Restored
         } else {
-            Self::reconcile_home(config, &manifest, relative_path, before.as_deref(), false)?
+            Self::reconcile_home(
+                config,
+                &manifest,
+                relative_path,
+                before.as_deref(),
+                backup_enabled,
+            )?
         };
         remove_path(&repo_file_path)?;
 
@@ -362,6 +373,8 @@ impl SyncService {
     /// passes through `$HOME`. The home path then follows layer priority (see
     /// [`HomeChange`]). After the move, the copies in `dedupe` (profiles that
     /// would inherit `to`, from [`Self::sibling_copies`]) are removed.
+    /// `backup_enabled` decides whether something replaced at the home path is
+    /// backed up first, as in [`Self::add_file_to_layer`].
     ///
     /// This is the one implementation of "move" for the CLI and the TUI.
     pub fn move_file(
@@ -370,6 +383,7 @@ impl SyncService {
         from: &str,
         to: &str,
         dedupe: &[String],
+        backup_enabled: bool,
     ) -> Result<HomeChange> {
         let repo_path = &config.repo_path;
         if from == to {
@@ -403,6 +417,17 @@ impl SyncService {
         let source = repo_path.join(from).join(relative_path);
         let dest = repo_path.join(to).join(relative_path);
 
+        // Bail before the manifest is touched when the stored copy is gone:
+        // moving the entry to a copy that exists nowhere would leave the file
+        // untracked and the home link broken, exactly like restore_home
+        // refuses. Nothing was changed.
+        if source.symlink_metadata().is_err() {
+            anyhow::bail!(
+                "Cannot move ~/{relative_path}: the stored copy {} is missing. Nothing was changed",
+                source.display()
+            );
+        }
+
         manifest
             .layer_files_mut(from)?
             .retain(|f| f != relative_path);
@@ -417,25 +442,31 @@ impl SyncService {
             Self::restore_home(config, relative_path, &source, b)?;
         }
 
-        if source.symlink_metadata().is_ok() {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).context("Failed to create directory")?;
-            }
-            // Same repository, so a rename never crosses a filesystem.
-            std::fs::rename(&source, &dest)
-                .with_context(|| format!("Failed to move {source:?} to {dest:?}"))?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).context("Failed to create directory")?;
         }
+        // Same repository, so a rename never crosses a filesystem.
+        std::fs::rename(&source, &dest)
+            .with_context(|| format!("Failed to move {source:?} to {dest:?}"))?;
         manifest.save(repo_path)?;
 
         let mut change = if leaving.is_some() {
             HomeChange::Restored
         } else {
-            Self::reconcile_home(config, &manifest, relative_path, before.as_deref(), false)?
+            Self::reconcile_home(
+                config,
+                &manifest,
+                relative_path,
+                before.as_deref(),
+                backup_enabled,
+            )?
         };
 
         for profile in dedupe {
             info!("Removing duplicate {} from '{}'", relative_path, profile);
-            if let Some(c) = Self::remove_file_from_layer(config, relative_path, profile)? {
+            if let Some(c) =
+                Self::remove_file_from_layer(config, relative_path, profile, backup_enabled)?
+            {
                 if c != HomeChange::Unchanged {
                     change = c;
                 }
@@ -611,8 +642,8 @@ impl SyncService {
             Err(_) => copy_content(content, &target)?,
         }
 
-        // ponytail: directories are compared by entry names only (shared
-        // helper); a full recursive compare if partial copies ever show up.
+        // The shared helper compares directories recursively, so a partially
+        // copied restore is detected here as well.
         let restored = target.symlink_metadata().is_ok_and(|m| !m.is_symlink())
             && crate::utils::move_to_common_validation::files_have_same_content(content, &target)?;
         if !restored {
@@ -673,51 +704,40 @@ impl SyncService {
                 .collect::<Vec<_>>()
         );
 
-        // Load the manifest to get synced files and common files
+        // Load the manifest to get the files each layer provides
         let manifest = ProfileManifest::load_or_backfill(&config.repo_path)?;
 
-        // Mark files that are already synced
-        let synced_set: HashSet<String> =
-            Self::get_synced_files(&config.repo_path, &config.active_profile)
-                .unwrap_or_default()
-                .iter()
-                .map(|p| {
-                    let p = p.replace('\\', "/");
-                    p.strip_prefix("./").unwrap_or(&p).to_string()
-                })
-                .collect();
-
-        // Also check if any found files are common files
-        let common_files_raw = manifest.get_common_files();
-        debug!("Common files from manifest (raw): {:?}", common_files_raw);
-
-        let common_files_set: HashSet<String> = common_files_raw
-            .iter()
-            .map(|p| {
-                let p = p.replace('\\', "/");
-                p.strip_prefix("./").unwrap_or(&p).to_string()
-            })
-            .collect();
-
-        debug!("Common files set (normalized): {:?}", common_files_set);
-
-        for dotfile in &mut found {
-            let rel_raw = dotfile.relative_path.to_string_lossy().replace('\\', "/");
-            let rel = rel_raw.strip_prefix("./").unwrap_or(&rel_raw).to_string();
-
-            if synced_set.contains(&rel) {
-                dotfile.synced = true;
+        // Which layer provides each file for the active profile, by resolution
+        // priority: the active profile's own copy wins over its ancestors,
+        // which win over common. Raw membership in a layer's list is not the
+        // source: a file tracked in common AND in a profile of the chain is
+        // provided by that profile, not by common.
+        let normalise = |p: &str| {
+            let p = p.replace('\\', "/");
+            p.strip_prefix("./").unwrap_or(&p).to_string()
+        };
+        let own_name = &config.active_profile;
+        let resolved: HashMap<String, String> = match manifest.resolve_files(own_name) {
+            Ok(files) => files
+                .into_iter()
+                .map(|r| (normalise(&r.relative_path), r.source_profile))
+                .collect(),
+            Err(e) => {
+                // Unresolvable manifest (unknown active profile, cycle): fall
+                // back to raw membership so the list still shows something.
+                warn!("Could not resolve files for '{own_name}': {e}");
+                let mut fallback = HashMap::new();
+                for f in manifest.get_common_files() {
+                    fallback.insert(normalise(f), "common".to_string());
+                }
+                if let Some(profile) = manifest.profiles.iter().find(|p| &p.name == own_name) {
+                    for f in &profile.synced_files {
+                        fallback.insert(normalise(f), own_name.clone());
+                    }
+                }
+                fallback
             }
-            if common_files_set.contains(&rel) {
-                debug!(
-                    "Marking file as common: {} (normalized: {})",
-                    dotfile.relative_path.display(),
-                    rel
-                );
-                dotfile.is_common = true;
-                dotfile.synced = true; // Common files are always synced
-            }
-        }
+        };
 
         // Also add custom files from config
         let home_dir = get_home_dir();
@@ -738,12 +758,11 @@ impl SyncService {
                 continue;
             }
 
-            let is_synced = synced_set.contains(custom_path);
-
             found.push(Dotfile {
                 original_path: full_path,
                 relative_path,
-                synced: is_synced,
+                // The marking pass below sets `synced` from the resolved layers.
+                synced: false,
                 description: None,
                 is_common: false,
                 is_custom: true,
@@ -751,97 +770,63 @@ impl SyncService {
             });
         }
 
-        // IMPORTANT: Also add synced files from manifest that aren't in the list yet
-        // This ensures that custom files synced on another machine still show up
-        // even if they're not in the local config.custom_files
-        for synced_path in &synced_set {
+        // IMPORTANT: Also add files the active profile resolves from the
+        // manifest that aren't in the list yet. This ensures that files synced
+        // on another machine still show up even if they're not in the local
+        // config.custom_files, and that files linked from common or from an
+        // ancestor show up too.
+        for (rel, source) in &resolved {
             // Skip if already in the list
             if found
                 .iter()
-                .any(|d| d.relative_path.to_string_lossy() == *synced_path)
+                .any(|d| normalise(&d.relative_path.to_string_lossy()) == *rel)
             {
                 continue;
             }
 
-            let full_path = home_dir.join(synced_path);
-            let relative_path = PathBuf::from(synced_path);
-
-            // Add even if file doesn't exist locally (might have been deleted)
-            // This allows user to see and manage it in the UI
+            // Add even if the file doesn't exist locally (might have been deleted)
+            // This allows the user to see and manage it in the UI
+            let is_common = source == "common";
+            let inherited_from = if is_common || source == own_name {
+                None
+            } else {
+                Some(source.clone())
+            };
             found.push(Dotfile {
-                original_path: full_path,
-                relative_path,
-                synced: true, // It's in the manifest, so it's synced
+                original_path: home_dir.join(rel),
+                relative_path: PathBuf::from(rel),
+                synced: true,
                 description: None,
-                is_common: false,
+                is_common,
                 is_custom: false,
-                inherited_from: None,
+                inherited_from,
             });
         }
 
-        // Add common files from manifest (or mark existing files as common)
-        let common_files = manifest.get_common_files();
-        for common_path in common_files {
-            let c_path_raw = common_path.replace('\\', "/");
-            let c_path = c_path_raw.strip_prefix("./").unwrap_or(&c_path_raw);
-
-            // Check if already in the list
-            let existing_idx = found.iter().position(|d| {
-                let d_path_raw = d.relative_path.to_string_lossy().replace('\\', "/");
-                let d_path = d_path_raw.strip_prefix("./").unwrap_or(&d_path_raw);
-                d_path == c_path
-            });
-
-            if let Some(idx) = existing_idx {
-                // File already in list - mark it as common
-                debug!("File {} already in list, marking as common", common_path);
-                found[idx].is_common = true;
-                found[idx].synced = true;
-            } else {
-                // File not in list - add it
-                let full_path = home_dir.join(common_path);
-                let relative_path = PathBuf::from(common_path);
-
-                found.push(Dotfile {
-                    original_path: full_path,
-                    relative_path,
-                    synced: true, // Common files are always synced
-                    description: None,
-                    is_common: true,
-                    is_custom: false,
-                    inherited_from: None,
-                });
-            }
-        }
-
-        // Files the active profile inherits from its ancestors. They are in effect (linked) but can
-        // only be changed in the profile that provides them, so they are listed read-only.
-        let normalise = |p: &str| {
-            let p = p.replace('\\', "/");
-            p.strip_prefix("./").unwrap_or(&p).to_string()
-        };
-        let own_name = &config.active_profile;
-        for resolved in manifest.resolve_files(own_name).unwrap_or_default() {
-            if resolved.source_profile == *own_name || resolved.source_profile == "common" {
-                continue;
-            }
-            let rel = normalise(&resolved.relative_path);
-            if let Some(existing) = found
-                .iter_mut()
-                .find(|d| normalise(&d.relative_path.to_string_lossy()) == rel)
-            {
-                existing.inherited_from = Some(resolved.source_profile.clone());
-                existing.synced = true;
-            } else {
-                found.push(Dotfile {
-                    original_path: home_dir.join(&rel),
-                    relative_path: PathBuf::from(&rel),
-                    synced: true,
-                    description: None,
-                    is_common: false,
-                    is_custom: false,
-                    inherited_from: Some(resolved.source_profile.clone()),
-                });
+        // Mark every entry with the layer that provides it: the winner only.
+        // A file tracked in common and in a profile of the chain shows that
+        // profile (or the ancestor that wins), never both layers.
+        for dotfile in &mut found {
+            let rel = normalise(&dotfile.relative_path.to_string_lossy());
+            match resolved.get(&rel).map(String::as_str) {
+                Some("common") => {
+                    debug!("Marking file as common: {rel}");
+                    dotfile.is_common = true;
+                    dotfile.inherited_from = None;
+                    dotfile.synced = true;
+                }
+                Some(source) if source == own_name.as_str() => {
+                    dotfile.is_common = false;
+                    dotfile.inherited_from = None;
+                    dotfile.synced = true;
+                }
+                Some(source) => {
+                    debug!("Marking file as inherited from '{source}': {rel}");
+                    dotfile.is_common = false;
+                    dotfile.inherited_from = Some(source.to_string());
+                    dotfile.synced = true;
+                }
+                None => {}
             }
         }
 
@@ -871,24 +856,15 @@ impl SyncService {
     // Common File Methods - For files shared across all profiles
     // ============================================================================
 
-    /// Add a file to common. See [`Self::add_file_to_layer`].
-    pub fn add_common_file_to_sync(
-        config: &Config,
-        full_path: &Path,
-        relative_path: &str,
-        backup_enabled: bool,
-    ) -> Result<AddFileResult> {
-        Self::add_file_to_layer(config, full_path, relative_path, "common", backup_enabled)
-    }
-
     /// Remove a file from common. See [`Self::remove_file_from_layer`].
     pub fn remove_common_file_from_sync(
         config: &Config,
         relative_path: &str,
+        backup_enabled: bool,
     ) -> Result<RemoveFileResult> {
         Ok(
-            match Self::remove_file_from_layer(config, relative_path, "common")? {
-                Some(_) => RemoveFileResult::Success,
+            match Self::remove_file_from_layer(config, relative_path, "common", backup_enabled)? {
+                Some(change) => RemoveFileResult::Success(change),
                 None => RemoveFileResult::NotSynced,
             },
         )
@@ -900,6 +876,7 @@ impl SyncService {
         config: &Config,
         relative_path: &str,
         profiles_to_cleanup: &[String],
+        backup_enabled: bool,
     ) -> Result<()> {
         Self::move_file(
             config,
@@ -907,32 +884,35 @@ impl SyncService {
             &config.active_profile,
             "common",
             profiles_to_cleanup,
+            backup_enabled,
         )
         .map(|_| ())
     }
 
     /// Move a file from the active profile to common. See [`Self::move_file`].
-    pub fn move_to_common(config: &Config, relative_path: &str) -> Result<()> {
-        Self::move_to_common_with_cleanup(config, relative_path, &[])
+    pub fn move_to_common(
+        config: &Config,
+        relative_path: &str,
+        backup_enabled: bool,
+    ) -> Result<()> {
+        Self::move_to_common_with_cleanup(config, relative_path, &[], backup_enabled)
     }
 
     /// Move a file from common to the active profile. See [`Self::move_file`].
-    pub fn move_from_common(config: &Config, relative_path: &str) -> Result<()> {
-        Self::move_file(config, relative_path, "common", &config.active_profile, &[]).map(|_| ())
-    }
-
-    /// Get the set of common files.
-    ///
-    /// # Arguments
-    ///
-    /// * `repo_path` - Path to the repository.
-    ///
-    /// # Returns
-    ///
-    /// Set of common file paths.
-    pub fn get_common_files(repo_path: &Path) -> Result<HashSet<String>> {
-        let manifest = ProfileManifest::load_or_backfill(repo_path)?;
-        Ok(manifest.get_common_files().iter().cloned().collect())
+    pub fn move_from_common(
+        config: &Config,
+        relative_path: &str,
+        backup_enabled: bool,
+    ) -> Result<()> {
+        Self::move_file(
+            config,
+            relative_path,
+            "common",
+            &config.active_profile,
+            &[],
+            backup_enabled,
+        )
+        .map(|_| ())
     }
 }
 
