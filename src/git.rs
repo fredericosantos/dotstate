@@ -1332,11 +1332,16 @@ impl GitManager {
             .map_err(|_| anyhow::anyhow!("Remote '{remote_name}' has no URL"))?;
 
         let new_url = if embed_credentials {
-            if let Some(token) = token {
-                add_credentials_to_url(current_url, token)
-            } else {
-                // No token available, can't embed
-                return Ok(());
+            match token {
+                Some(token) => add_credentials_to_url(current_url, token),
+                // Embedding requested but no token available: this is a
+                // failure, not a silent success — the caller would log the
+                // setting as applied when it never was.
+                None => anyhow::bail!(
+                    "Cannot embed credentials in the remote URL: no GitHub token \
+                     available. Set DOTSTATE_GITHUB_TOKEN or configure a token, \
+                     or disable the embed_credentials_in_url setting."
+                ),
             }
         } else {
             remove_credentials_from_url(current_url)
@@ -2609,6 +2614,46 @@ mod tests {
         // The ssh user name is not a credential.
         assert!(!url_has_credentials("ssh://git@github.com/user/repo.git"));
         assert!(!url_has_credentials("git@github.com:user/repo.git"));
+    }
+
+    /// Requesting embedding with no token available must fail: returning
+    /// `Ok` is indistinguishable from "URL already correct", and the caller
+    /// would log the setting as applied when it never was.
+    #[test]
+    fn test_update_remote_credentials_no_token_is_error() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = GitManager::open_or_init(tmp.path()).unwrap();
+        mgr.repo()
+            .remote("origin", "https://github.com/user/repo.git")
+            .unwrap();
+
+        // Embedding requested but no token available: must error.
+        let result = mgr.update_remote_credentials("origin", None, true);
+        assert!(
+            result.is_err(),
+            "must error when no token is available for embedding"
+        );
+        assert_eq!(
+            mgr.get_remote_url("origin").unwrap(),
+            "https://github.com/user/repo.git",
+            "the URL must be untouched after the error"
+        );
+
+        // With a token: embedded.
+        mgr.update_remote_credentials("origin", Some("ghp_new"), true)
+            .unwrap();
+        assert_eq!(
+            mgr.get_remote_url("origin").unwrap(),
+            "https://ghp_new@github.com/user/repo.git"
+        );
+
+        // Embedding disabled: credentials removed, no token needed.
+        mgr.update_remote_credentials("origin", None, false)
+            .unwrap();
+        assert_eq!(
+            mgr.get_remote_url("origin").unwrap(),
+            "https://github.com/user/repo.git"
+        );
     }
 
     /// Cleanup after a failed operation must never rewrite the working
