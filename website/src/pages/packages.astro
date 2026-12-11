@@ -68,7 +68,7 @@ import DocsLayout from '../layouts/DocsLayout.astro';
     -n mise -m custom <span class="k">\</span>
     --install-command  "curl https://mise.run | sh" <span class="k">\</span>
     --existence-check  "command -v mise"</code></pre>
-    <p class="reveal">The existence check is anything that exits <code>0</code> when the tool is present. The install command is run in a subshell — <strong>not</strong> interpreted by your login shell — so there's no shell-injection surface.</p>
+    <p class="reveal">The existence check is anything that exits <code>0</code> when the tool is present. The install command runs through <code>sh -c</code> — not your login shell — so it executes verbatim: register only custom packages whose commands you trust.</p>
 
     <blockquote class="reveal">
         <strong>Security note.</strong> dotstate never runs install commands automatically. You opt in explicitly: the
