@@ -159,6 +159,7 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!("Options:");
             println!("  -p, --profile <NAME>  Target profile (defaults to active profile)");
             println!("  -v, --verbose         Show detailed package information");
+            println!("      --common          List common packages (shared across all profiles)");
         }
         Some("add") => {
             println!("Usage: dotstate packages add [OPTIONS]");
@@ -178,6 +179,9 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!(
                 "      --existence-check <CMD>  Command to check if package exists (optional)"
             );
+            println!(
+                "      --common              Add to common packages (shared across all profiles)"
+            );
             println!();
             println!("Examples:");
             println!("  dotstate packages add -n ripgrep -m brew -b rg");
@@ -192,6 +196,7 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!("Options:");
             println!("  -p, --profile <NAME>  Target profile (defaults to active profile)");
             println!("  -y, --yes             Skip confirmation prompt");
+            println!("      --common          Remove from common packages (shared across all profiles)");
             println!();
             println!("Examples:");
             println!("  dotstate packages remove ripgrep");
@@ -205,6 +210,7 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!();
             println!("Options:");
             println!("  -p, --profile <NAME>  Target profile (defaults to active profile)");
+            println!("      --common          Check common packages (shared across all profiles)");
         }
         Some("install") => {
             println!("Usage: dotstate packages install [OPTIONS]");
@@ -214,6 +220,7 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!("Options:");
             println!("  -p, --profile <NAME>  Target profile (defaults to active profile)");
             println!("  -v, --verbose         Show package manager output");
+            println!("      --common          Install missing common packages (shared across all profiles)");
         }
         Some(cmd) => {
             eprintln!("Unknown command: {cmd}");
