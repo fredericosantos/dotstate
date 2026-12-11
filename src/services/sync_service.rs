@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::file_manager::{copy_dir_all, Dotfile, FileManager};
 use crate::utils::{get_home_dir, sync_validation, ProfileManifest, SymlinkManager};
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
@@ -673,51 +673,40 @@ impl SyncService {
                 .collect::<Vec<_>>()
         );
 
-        // Load the manifest to get synced files and common files
+        // Load the manifest to get the files each layer provides
         let manifest = ProfileManifest::load_or_backfill(&config.repo_path)?;
 
-        // Mark files that are already synced
-        let synced_set: HashSet<String> =
-            Self::get_synced_files(&config.repo_path, &config.active_profile)
-                .unwrap_or_default()
-                .iter()
-                .map(|p| {
-                    let p = p.replace('\\', "/");
-                    p.strip_prefix("./").unwrap_or(&p).to_string()
-                })
-                .collect();
-
-        // Also check if any found files are common files
-        let common_files_raw = manifest.get_common_files();
-        debug!("Common files from manifest (raw): {:?}", common_files_raw);
-
-        let common_files_set: HashSet<String> = common_files_raw
-            .iter()
-            .map(|p| {
-                let p = p.replace('\\', "/");
-                p.strip_prefix("./").unwrap_or(&p).to_string()
-            })
-            .collect();
-
-        debug!("Common files set (normalized): {:?}", common_files_set);
-
-        for dotfile in &mut found {
-            let rel_raw = dotfile.relative_path.to_string_lossy().replace('\\', "/");
-            let rel = rel_raw.strip_prefix("./").unwrap_or(&rel_raw).to_string();
-
-            if synced_set.contains(&rel) {
-                dotfile.synced = true;
+        // Which layer provides each file for the active profile, by resolution
+        // priority: the active profile's own copy wins over its ancestors,
+        // which win over common. Raw membership in a layer's list is not the
+        // source: a file tracked in common AND in a profile of the chain is
+        // provided by that profile, not by common.
+        let normalise = |p: &str| {
+            let p = p.replace('\\', "/");
+            p.strip_prefix("./").unwrap_or(&p).to_string()
+        };
+        let own_name = &config.active_profile;
+        let resolved: HashMap<String, String> = match manifest.resolve_files(own_name) {
+            Ok(files) => files
+                .into_iter()
+                .map(|r| (normalise(&r.relative_path), r.source_profile))
+                .collect(),
+            Err(e) => {
+                // Unresolvable manifest (unknown active profile, cycle): fall
+                // back to raw membership so the list still shows something.
+                warn!("Could not resolve files for '{own_name}': {e}");
+                let mut fallback = HashMap::new();
+                for f in manifest.get_common_files() {
+                    fallback.insert(normalise(f), "common".to_string());
+                }
+                if let Some(profile) = manifest.profiles.iter().find(|p| &p.name == own_name) {
+                    for f in &profile.synced_files {
+                        fallback.insert(normalise(f), own_name.clone());
+                    }
+                }
+                fallback
             }
-            if common_files_set.contains(&rel) {
-                debug!(
-                    "Marking file as common: {} (normalized: {})",
-                    dotfile.relative_path.display(),
-                    rel
-                );
-                dotfile.is_common = true;
-                dotfile.synced = true; // Common files are always synced
-            }
-        }
+        };
 
         // Also add custom files from config
         let home_dir = get_home_dir();
@@ -738,12 +727,11 @@ impl SyncService {
                 continue;
             }
 
-            let is_synced = synced_set.contains(custom_path);
-
             found.push(Dotfile {
                 original_path: full_path,
                 relative_path,
-                synced: is_synced,
+                // The marking pass below sets `synced` from the resolved layers.
+                synced: false,
                 description: None,
                 is_common: false,
                 is_custom: true,
@@ -751,97 +739,63 @@ impl SyncService {
             });
         }
 
-        // IMPORTANT: Also add synced files from manifest that aren't in the list yet
-        // This ensures that custom files synced on another machine still show up
-        // even if they're not in the local config.custom_files
-        for synced_path in &synced_set {
+        // IMPORTANT: Also add files the active profile resolves from the
+        // manifest that aren't in the list yet. This ensures that files synced
+        // on another machine still show up even if they're not in the local
+        // config.custom_files, and that files linked from common or from an
+        // ancestor show up too.
+        for (rel, source) in &resolved {
             // Skip if already in the list
             if found
                 .iter()
-                .any(|d| d.relative_path.to_string_lossy() == *synced_path)
+                .any(|d| normalise(&d.relative_path.to_string_lossy()) == *rel)
             {
                 continue;
             }
 
-            let full_path = home_dir.join(synced_path);
-            let relative_path = PathBuf::from(synced_path);
-
-            // Add even if file doesn't exist locally (might have been deleted)
-            // This allows user to see and manage it in the UI
+            // Add even if the file doesn't exist locally (might have been deleted)
+            // This allows the user to see and manage it in the UI
+            let is_common = source == "common";
+            let inherited_from = if is_common || source == own_name {
+                None
+            } else {
+                Some(source.clone())
+            };
             found.push(Dotfile {
-                original_path: full_path,
-                relative_path,
-                synced: true, // It's in the manifest, so it's synced
+                original_path: home_dir.join(rel),
+                relative_path: PathBuf::from(rel),
+                synced: true,
                 description: None,
-                is_common: false,
+                is_common,
                 is_custom: false,
-                inherited_from: None,
+                inherited_from,
             });
         }
 
-        // Add common files from manifest (or mark existing files as common)
-        let common_files = manifest.get_common_files();
-        for common_path in common_files {
-            let c_path_raw = common_path.replace('\\', "/");
-            let c_path = c_path_raw.strip_prefix("./").unwrap_or(&c_path_raw);
-
-            // Check if already in the list
-            let existing_idx = found.iter().position(|d| {
-                let d_path_raw = d.relative_path.to_string_lossy().replace('\\', "/");
-                let d_path = d_path_raw.strip_prefix("./").unwrap_or(&d_path_raw);
-                d_path == c_path
-            });
-
-            if let Some(idx) = existing_idx {
-                // File already in list - mark it as common
-                debug!("File {} already in list, marking as common", common_path);
-                found[idx].is_common = true;
-                found[idx].synced = true;
-            } else {
-                // File not in list - add it
-                let full_path = home_dir.join(common_path);
-                let relative_path = PathBuf::from(common_path);
-
-                found.push(Dotfile {
-                    original_path: full_path,
-                    relative_path,
-                    synced: true, // Common files are always synced
-                    description: None,
-                    is_common: true,
-                    is_custom: false,
-                    inherited_from: None,
-                });
-            }
-        }
-
-        // Files the active profile inherits from its ancestors. They are in effect (linked) but can
-        // only be changed in the profile that provides them, so they are listed read-only.
-        let normalise = |p: &str| {
-            let p = p.replace('\\', "/");
-            p.strip_prefix("./").unwrap_or(&p).to_string()
-        };
-        let own_name = &config.active_profile;
-        for resolved in manifest.resolve_files(own_name).unwrap_or_default() {
-            if resolved.source_profile == *own_name || resolved.source_profile == "common" {
-                continue;
-            }
-            let rel = normalise(&resolved.relative_path);
-            if let Some(existing) = found
-                .iter_mut()
-                .find(|d| normalise(&d.relative_path.to_string_lossy()) == rel)
-            {
-                existing.inherited_from = Some(resolved.source_profile.clone());
-                existing.synced = true;
-            } else {
-                found.push(Dotfile {
-                    original_path: home_dir.join(&rel),
-                    relative_path: PathBuf::from(&rel),
-                    synced: true,
-                    description: None,
-                    is_common: false,
-                    is_custom: false,
-                    inherited_from: Some(resolved.source_profile.clone()),
-                });
+        // Mark every entry with the layer that provides it: the winner only.
+        // A file tracked in common and in a profile of the chain shows that
+        // profile (or the ancestor that wins), never both layers.
+        for dotfile in &mut found {
+            let rel = normalise(&dotfile.relative_path.to_string_lossy());
+            match resolved.get(&rel).map(String::as_str) {
+                Some("common") => {
+                    debug!("Marking file as common: {rel}");
+                    dotfile.is_common = true;
+                    dotfile.inherited_from = None;
+                    dotfile.synced = true;
+                }
+                Some(source) if source == own_name.as_str() => {
+                    dotfile.is_common = false;
+                    dotfile.inherited_from = None;
+                    dotfile.synced = true;
+                }
+                Some(source) => {
+                    debug!("Marking file as inherited from '{source}': {rel}");
+                    dotfile.is_common = false;
+                    dotfile.inherited_from = Some(source.to_string());
+                    dotfile.synced = true;
+                }
+                None => {}
             }
         }
 

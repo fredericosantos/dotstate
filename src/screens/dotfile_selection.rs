@@ -923,7 +923,14 @@ impl DotfileSelectionScreen {
             .iter()
             .filter(|d| d.inherited_from.is_some())
             .count();
-        let profile_count = self.state.dotfiles.len() - common_count - inherited_count;
+        // saturating: the scan marks a file with its winning layer only, so
+        // the flags are disjoint; this only guards against a stale state.
+        let profile_count = self
+            .state
+            .dotfiles
+            .len()
+            .saturating_sub(common_count)
+            .saturating_sub(inherited_count);
 
         #[allow(unused)] // list_idx is unused but is needed if we want to show tree structure
         let items: Vec<ListItem> = display_items
