@@ -1069,14 +1069,17 @@ impl GitManager {
                         // Check for conflicts
                         let index = self.repo.index().context("Failed to get index")?;
                         if index.has_conflicts() {
-                            // Abort the rebase on conflict
+                            // Abort the rebase on conflict; the abort restores
+                            // the repo to its pre-pull state, so no manual
+                            // rebase steps apply.
                             self.abort_rebase(&mut rebase, branch);
                             return Err(anyhow::anyhow!(
-                                "Rebase conflicts detected. Please resolve manually:\n\
-                                1. Run 'git status' to see conflicted files\n\
-                                2. Edit files to resolve conflicts\n\
-                                3. Run 'git add <file>' for each resolved file\n\
-                                4. Run 'git rebase --continue'"
+                                "Rebase conflicts detected: the remote commits \
+                                 conflict with your local changes.\n\n\
+                                 The rebase was aborted and the repository was \
+                                 restored to its pre-pull state (your local \
+                                 commits are intact). Integrate the remote \
+                                 changes manually, then sync again."
                             ));
                         }
 
