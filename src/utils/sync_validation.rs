@@ -178,7 +178,9 @@ pub fn directory_contains_synced_files(dir_path: &str, synced_files: &HashSet<St
             return true;
         }
 
-        // Check with/without leading dot variations
+        // Check with/without leading dot variations, component-wise:
+        // string-prefix matching would count ".config-backup/x" as inside
+        // ".config" and refuse the add with a wrong reason.
         let dir_with_dot = if normalized.starts_with('.') {
             normalized.to_string()
         } else {
@@ -190,11 +192,12 @@ pub fn directory_contains_synced_files(dir_path: &str, synced_files: &HashSet<St
             normalized
         };
 
-        let synced_str = synced_file.as_str();
-        if synced_str.starts_with(&dir_with_dot) && synced_str != dir_with_dot {
+        let with_dot = PathBuf::from(&dir_with_dot);
+        if synced_path.starts_with(&with_dot) && synced_path != with_dot {
             return true;
         }
-        if synced_str.starts_with(dir_without_dot) && synced_str != dir_without_dot {
+        let without_dot = PathBuf::from(dir_without_dot);
+        if synced_path.starts_with(&without_dot) && synced_path != without_dot {
             return true;
         }
     }
@@ -743,6 +746,38 @@ mod tests {
 
         assert!(directory_contains_synced_files(".nvim", &synced));
         assert!(!directory_contains_synced_files(".config", &synced));
+    }
+
+    #[test]
+    fn test_directory_contains_synced_files_no_string_prefix_confusion() {
+        // A synced file under ".config-backup" must not make adding ".config"
+        // fail: string-prefix matching counts ".config-backup/x" as inside
+        // ".config". Comparison must be per path component, like the mirror
+        // check already does.
+        let mut synced = HashSet::new();
+        synced.insert(".config-backup/x".to_string());
+
+        assert!(!directory_contains_synced_files(".config", &synced));
+
+        // A sibling sharing a longer prefix must not match either.
+        let mut synced = HashSet::new();
+        synced.insert(".config-extra/x".to_string());
+        assert!(!directory_contains_synced_files(".config", &synced));
+        assert!(!directory_contains_synced_files("config", &synced));
+
+        // A real child still matches.
+        let mut synced = HashSet::new();
+        synced.insert(".config/app/rc".to_string());
+        assert!(directory_contains_synced_files(".config", &synced));
+
+        // The leading-dot variations still match, component-wise.
+        let mut synced = HashSet::new();
+        synced.insert("nvim/init.vim".to_string());
+        assert!(directory_contains_synced_files(".nvim", &synced));
+
+        let mut synced = HashSet::new();
+        synced.insert(".nvim/init.vim".to_string());
+        assert!(directory_contains_synced_files("nvim", &synced));
     }
 
     #[test]
