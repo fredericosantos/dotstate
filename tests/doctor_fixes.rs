@@ -40,6 +40,45 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
     report.results.iter().find(|r| r.check_name == check_name)
 }
 
+/// Finding 17: a missing manifest must be reported with a backfill fix,
+/// not passed as "0 profiles" while every other consumer backfills from
+/// the repo folders.
+#[test]
+fn doctor_fix_rebuilds_missing_manifest_from_repo_folders() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_synced_file("work", ".zshrc", "stored content")
+        .with_env_override()
+        .build()?;
+
+    // Remove the manifest: the repo folders still hold the profile.
+    let manifest_path = env.repo_path.join(".dotstate-profiles.toml");
+    std::fs::remove_file(&manifest_path)?;
+
+    let config = doctor_config(&env, "work", false);
+    let report = run_doctor(config, true)?;
+
+    // The fix ran: a manifest exists again and knows the profile.
+    assert!(
+        manifest_path.exists(),
+        "the fix must recreate the manifest"
+    );
+    let manifest = env.load_manifest()?;
+    assert!(manifest.profiles.iter().any(|p| p.name == "work"));
+
+    // The missing-manifest report was repaired, not passed as "0 profiles".
+    let res = result_for(&report, "manifest").expect("manifest check missing");
+    assert_eq!(res.status, ValidationStatus::Pass);
+    assert!(
+        res.message.starts_with("Fixed:"),
+        "got: {}",
+        res.message
+    );
+
+    Ok(())
+}
+
 /// Finding 14: a missing symlink must be reported once, with one remedy.
 /// The orphan check ("Clean up missing symlinks") and the validity check
 /// ("Re-activate profile") fired on the same condition with opposite

@@ -995,6 +995,25 @@ impl Doctor {
     fn check_profiles(&mut self) -> Result<()> {
         let start = Instant::now();
 
+        // A missing manifest is not "0 profiles": every other consumer
+        // backfills from the repo folders, and skill.md says DotState owns
+        // this file. Report it with a fix instead of passing. `load` stays
+        // write-free here, so the rebuild happens in the fix, not the check.
+        if !ProfileManifest::manifest_path(&self.config.repo_path).exists() {
+            self.add_result(
+                "Profiles",
+                "manifest",
+                "No profile manifest found in the repository",
+                ValidationStatus::Warning,
+                Some("Rebuild manifest"),
+                Some(vec![
+                    "DotState can rebuild it by scanning the repository folders".to_string(),
+                ]),
+                start,
+            );
+            return Ok(());
+        }
+
         match ProfileManifest::load(&self.config.repo_path) {
             Ok(manifest) => {
                 self.add_result(
@@ -1963,11 +1982,12 @@ impl Doctor {
                 }
             }
             "Rebuild manifest" => {
-                // This fix is offered exactly when `load` failed (the file
-                // exists but cannot be read or parsed), so `load_or_backfill`
-                // would just repeat the same failure. Move the broken file
-                // aside - never delete it, the user may want to recover it -
-                // then rebuild from the repo folders.
+                // Offered when the manifest is missing, or when `load`
+                // failed (the file exists but cannot be read or parsed) -
+                // `load_or_backfill` would just repeat the failing `load`
+                // in the second case. Move a corrupt file aside - never
+                // delete it, the user may want to recover it - then rebuild
+                // from the repo folders.
                 let manifest_path = ProfileManifest::manifest_path(&self.config.repo_path);
                 if manifest_path.exists() {
                     let aside = manifest_path.with_extension("toml.corrupt");
