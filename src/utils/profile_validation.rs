@@ -90,8 +90,8 @@ pub fn validate_profile_name(name: &str, existing_profiles: &[String]) -> Result
 /// # Transformations
 /// - Trim whitespace
 /// - Replace spaces with hyphens
-/// - Remove invalid characters
-/// - Truncate to `MAX_NAME_LENGTH`
+/// - Replace other invalid characters with `_`
+/// - Truncate to `MAX_NAME_LENGTH` characters
 #[must_use]
 pub fn sanitize_profile_name(name: &str) -> String {
     name.trim()
