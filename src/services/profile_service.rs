@@ -410,7 +410,8 @@ impl ProfileService {
     ///
     /// # Errors
     ///
-    /// Returns an error if the profile is active or doesn't exist.
+    /// Returns an error if the profile is active, not in the manifest, or is
+    /// inherited by another profile. Nothing is changed on those paths.
     pub fn delete_profile(
         repo_path: &Path,
         profile_name: &str,
@@ -423,8 +424,15 @@ impl ProfileService {
             ));
         }
 
+        // Load the manifest once and validate before touching disk: removing the
+        // folder first would destroy files even when the delete is then rejected
+        // (an untracked folder with the profile's name is a supported state).
+        let mut manifest = Self::load_manifest(repo_path)?;
+        if !manifest.has_profile(profile_name) {
+            return Err(anyhow::anyhow!("Profile '{profile_name}' not found"));
+        }
+
         // Check if other profiles inherit from this one
-        let manifest = Self::load_manifest(repo_path)?;
         let inheriting = manifest.get_inheriting_profiles(profile_name);
         if !inheriting.is_empty() {
             let names = inheriting.join(", ");
@@ -434,18 +442,19 @@ impl ProfileService {
             ));
         }
 
+        // Manifest first: remove the entry and save before deleting anything. If
+        // the folder removal below fails, the profile is gone from the manifest
+        // but its folder stays as a harmless orphan; the reverse order would
+        // leave the manifest referencing deleted files, or destroy files on a
+        // manifest error.
+        manifest.remove_profile(profile_name);
+        Self::save_manifest(repo_path, &manifest)?;
+
         // Remove profile folder from repo
         let profile_path = repo_path.join(profile_name);
         if profile_path.exists() {
             std::fs::remove_dir_all(&profile_path).context("Failed to remove profile directory")?;
         }
-
-        // Remove from manifest
-        let mut manifest = Self::load_manifest(repo_path)?;
-        if !manifest.remove_profile(profile_name) {
-            return Err(anyhow::anyhow!("Profile '{profile_name}' not found"));
-        }
-        Self::save_manifest(repo_path, &manifest)?;
 
         info!("Deleted profile: {}", profile_name);
         Ok(())
@@ -641,6 +650,7 @@ impl ProfileService {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use tempfile::TempDir;
 
     #[test]
     fn test_sanitize_empty_name() {
@@ -657,5 +667,49 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Cannot delete active profile"));
+    }
+
+    #[test]
+    fn test_delete_profile_not_in_manifest_keeps_folder() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+
+        // A manifest without "ghost", plus an untracked folder holding user files.
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("main".to_string(), None);
+        manifest.save(repo).unwrap();
+        std::fs::create_dir_all(repo.join("ghost")).unwrap();
+        std::fs::write(repo.join("ghost").join(".keep"), "user data").unwrap();
+
+        let result = ProfileService::delete_profile(repo, "ghost", "main");
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("not found"));
+        assert!(
+            repo.join("ghost").join(".keep").exists(),
+            "a rejected delete must not destroy the folder"
+        );
+    }
+
+    #[test]
+    fn test_delete_profile_removes_folder_and_manifest_entry() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("main".to_string(), None);
+        manifest.add_profile("work".to_string(), None);
+        manifest.save(repo).unwrap();
+        std::fs::create_dir_all(repo.join("work")).unwrap();
+        std::fs::write(repo.join("work").join(".work-file"), "data").unwrap();
+
+        ProfileService::delete_profile(repo, "work", "main").unwrap();
+
+        assert!(!repo.join("work").exists(), "folder must be removed");
+        let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        assert!(!manifest.has_profile("work"));
+        assert!(manifest.has_profile("main"));
     }
 }
