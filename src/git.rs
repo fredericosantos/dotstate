@@ -25,16 +25,29 @@ pub fn redact_credentials(url: &str) -> String {
 
 /// Remove credentials from a git URL.
 ///
+/// Only `https://` URLs carry credentials. The user portion of an SSH URL
+/// (`ssh://git@...`, `git@...`) is the SSH login name, not a secret, and
+/// must be preserved; an '@' in the path is part of the repository path.
+///
 /// Transforms:
 /// - `https://token@github.com/user/repo.git` -> `https://github.com/user/repo.git`
 /// - `https://user:pass@github.com/user/repo.git` -> `https://github.com/user/repo.git`
+/// - `ssh://git@github.com/user/repo.git` -> unchanged
+/// - `git@github.com:user/repo.git` -> unchanged
+/// - `https://github.com/user/repo@x.git` -> unchanged
 #[must_use]
 pub fn remove_credentials_from_url(url: &str) -> String {
-    if let Some(protocol_end) = url.find("://") {
-        let after_protocol = &url[protocol_end + 3..];
-        if let Some(at_pos) = after_protocol.find('@') {
-            let host_and_path = &after_protocol[at_pos + 1..];
-            return format!("{}://{}", &url[..protocol_end], host_and_path);
+    if let Some(rest) = url.strip_prefix("https://") {
+        if let Some(at_pos) = rest.find('@') {
+            // Only strip when the '@' is in the authority (before the first
+            // '/'), not when it is part of the repository path.
+            let in_authority = match rest.find('/') {
+                Some(slash) => at_pos < slash,
+                None => true,
+            };
+            if in_authority {
+                return format!("https://{}", &rest[at_pos + 1..]);
+            }
         }
     }
     url.to_string()
@@ -59,14 +72,23 @@ pub fn add_credentials_to_url(url: &str, token: &str) -> String {
     }
 }
 
-/// Check if a URL has embedded credentials.
+/// Check if a URL has embedded credentials (a token or password).
+///
+/// Only http(s) URLs carry credentials; the user portion of an SSH URL is
+/// the SSH login name, not a secret, and an '@' in the path is part of the
+/// repository path.
 #[must_use]
 pub fn url_has_credentials(url: &str) -> bool {
-    if let Some(protocol_end) = url.find("://") {
-        let after_protocol = &url[protocol_end + 3..];
-        return after_protocol.contains('@');
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    match rest {
+        Some(rest) => match rest.find('/') {
+            Some(slash) => rest[..slash].contains('@'),
+            None => rest.contains('@'),
+        },
+        None => false,
     }
-    false
 }
 
 /// Check if a URL is an SSH-based git URL.
@@ -2532,6 +2554,61 @@ mod tests {
             "origin must not contain the token: {origin}"
         );
         assert_eq!(origin, remote.to_str().unwrap());
+    }
+
+    /// `remove_credentials_from_url` must only touch `https://` URLs: the
+    /// user portion of an SSH URL (`ssh://git@...`, `git@...`) is the SSH
+    /// login name, not a secret, and stripping it corrupts the remote.
+    #[test]
+    fn test_remove_credentials_from_url() {
+        // Token embedded in an https URL: stripped.
+        assert_eq!(
+            remove_credentials_from_url("https://ghp_secret@github.com/user/repo.git"),
+            "https://github.com/user/repo.git"
+        );
+        // user:password embedded in an https URL: stripped.
+        assert_eq!(
+            remove_credentials_from_url("https://user:pass@github.com/user/repo.git"),
+            "https://github.com/user/repo.git"
+        );
+        // An '@' in the path is not a credential: untouched.
+        assert_eq!(
+            remove_credentials_from_url("https://github.com/user/repo@x.git"),
+            "https://github.com/user/repo@x.git"
+        );
+        // Clean https URL: untouched.
+        assert_eq!(
+            remove_credentials_from_url("https://github.com/user/repo.git"),
+            "https://github.com/user/repo.git"
+        );
+        // ssh:// user name: not a credential, untouched.
+        assert_eq!(
+            remove_credentials_from_url("ssh://git@github.com/user/repo.git"),
+            "ssh://git@github.com/user/repo.git"
+        );
+        // scp-like form: untouched.
+        assert_eq!(
+            remove_credentials_from_url("git@github.com:user/repo.git"),
+            "git@github.com:user/repo.git"
+        );
+    }
+
+    /// `url_has_credentials` makes the same distinction: only an '@' in
+    /// the authority of an http(s) URL counts as embedded credentials.
+    #[test]
+    fn test_url_has_credentials() {
+        assert!(url_has_credentials(
+            "https://ghp_secret@github.com/user/repo.git"
+        ));
+        assert!(url_has_credentials(
+            "https://user:pass@github.com/user/repo.git"
+        ));
+        assert!(!url_has_credentials("https://github.com/user/repo.git"));
+        // '@' in the path is not a credential.
+        assert!(!url_has_credentials("https://github.com/user/repo@x.git"));
+        // The ssh user name is not a credential.
+        assert!(!url_has_credentials("ssh://git@github.com/user/repo.git"));
+        assert!(!url_has_credentials("git@github.com:user/repo.git"));
     }
 
     /// Cleanup after a failed operation must never rewrite the working
