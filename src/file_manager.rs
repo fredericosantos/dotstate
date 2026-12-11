@@ -197,7 +197,6 @@ impl FileManager {
     }
 
     /// Get home directory
-    #[allow(dead_code)]
     #[must_use]
     pub fn home_dir(&self) -> &Path {
         &self.home_dir

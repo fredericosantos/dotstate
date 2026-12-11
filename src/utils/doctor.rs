@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use crossterm::style::{Attribute, Color, Stylize};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::process::Command;
@@ -729,46 +729,43 @@ impl Doctor {
                         .find(|l| l.contains("origin") && l.contains("(fetch)"))
                         .and_then(|l| l.split_whitespace().nth(1));
 
-                    match origin {
-                        Some(url) => {
-                            // Redact any tokens/credentials from the URL
-                            let safe_url = crate::git::redact_credentials(url);
-                            self.add_result(
-                                "Repository",
-                                "git_remote",
-                                &format!("Remote configured: {safe_url}"),
-                                ValidationStatus::Pass,
-                                None,
-                                None,
-                                start,
-                            );
-                        }
-                        None => {
-                            // Remotes exist but none is named origin: report
-                            // instead of vanishing silently.
-                            let mut names: Vec<String> = Vec::new();
-                            for line in remote_str.lines() {
-                                if let Some(name) = line.split_whitespace().next() {
-                                    if !names.iter().any(|n| n == name) {
-                                        names.push(name.to_string());
-                                    }
+                    if let Some(url) = origin {
+                        // Redact any tokens/credentials from the URL
+                        let safe_url = crate::git::redact_credentials(url);
+                        self.add_result(
+                            "Repository",
+                            "git_remote",
+                            &format!("Remote configured: {safe_url}"),
+                            ValidationStatus::Pass,
+                            None,
+                            None,
+                            start,
+                        );
+                    } else {
+                        // Remotes exist but none is named origin: report
+                        // instead of vanishing silently.
+                        let mut names: Vec<String> = Vec::new();
+                        for line in remote_str.lines() {
+                            if let Some(name) = line.split_whitespace().next() {
+                                if !names.iter().any(|n| n == name) {
+                                    names.push(name.to_string());
                                 }
                             }
-                            self.add_result(
-                                "Repository",
-                                "git_remote",
-                                &format!(
-                                    "No 'origin' remote configured (remotes: {})",
-                                    names.join(", ")
-                                ),
-                                ValidationStatus::Warning,
-                                None,
-                                Some(vec![
-                                    "Git sync expects a remote named 'origin'".to_string()
-                                ]),
-                                start,
-                            );
                         }
+                        self.add_result(
+                            "Repository",
+                            "git_remote",
+                            &format!(
+                                "No 'origin' remote configured (remotes: {})",
+                                names.join(", ")
+                            ),
+                            ValidationStatus::Warning,
+                            None,
+                            Some(vec![
+                                "Git sync expects a remote named 'origin'".to_string()
+                            ]),
+                            start,
+                        );
                     }
                 }
             }
@@ -2020,22 +2017,6 @@ impl Doctor {
     }
 }
 
-// Keep the old interface for compatibility (will be removed later)
-impl Doctor {
-    #[allow(dead_code)]
-    #[must_use]
-    pub fn new_legacy(config: Config, fix_mode: bool) -> Self {
-        Self::new(
-            config,
-            DoctorOptions {
-                fix_mode,
-                verbose: false,
-                json_output: false,
-            },
-        )
-    }
-}
-
 /// Health of one tracked symlink, as seen on disk.
 #[derive(Debug, PartialEq)]
 enum SymlinkHealth {
@@ -2253,7 +2234,7 @@ mod tests {
         );
 
         assert_eq!(untracked, [".tmux.conf"]);
-        assert!(linked.is_empty());
+        assert_eq!(linked, Vec::<(String, std::path::PathBuf)>::new());
 
         // A source from the winning layer does cover it.
         let (untracked, _) = split_untracked(
@@ -2262,7 +2243,7 @@ mod tests {
             &home,
             &repo,
         );
-        assert!(untracked.is_empty());
+        assert_eq!(untracked, Vec::<String>::new());
 
         // Component-wise matching: "subwork" must not satisfy the "work"
         // layer even though its name ends with it.

@@ -656,7 +656,7 @@ mod tests {
         let result = validate_move_to_common(repo_path, "profile_a", ".config").unwrap();
 
         assert!(!result.can_proceed);
-        assert!(result.profiles_to_cleanup.is_empty());
+        assert_eq!(result.profiles_to_cleanup, Vec::<String>::new());
         assert!(result.conflicts.iter().any(|c| {
             matches!(c, MoveToCommonConflict::DifferentContentInProfile { .. })
         }));

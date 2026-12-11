@@ -41,7 +41,7 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
 }
 
 /// Finding 11: a repo whose only remote is named something other than
-/// "origin" must still produce a git_remote result, not vanish.
+/// "origin" must still produce a `git_remote` result, not vanish.
 #[test]
 fn doctor_reports_missing_origin_remote() -> Result<()> {
     let env = TestEnv::new()
@@ -138,11 +138,12 @@ fn doctor_reports_real_file_at_tracked_path_as_not_a_symlink() -> Result<()> {
     );
 
     // The wrong-target bucket must not claim this case.
-    let invalid = result_for(&report, "invalid");
-    assert!(
-        invalid.map_or(true, |r| !r.message.contains("point to wrong targets")),
-        "a real file is not a wrong target"
-    );
+    if let Some(r) = result_for(&report, "invalid") {
+        assert!(
+            !r.message.contains("point to wrong targets"),
+            "a real file is not a wrong target"
+        );
+    }
 
     Ok(())
 }
