@@ -265,8 +265,9 @@ impl SymlinkManager {
         );
 
         // Refuse before any change: a blocked link would otherwise fail part-way
-        // and leave the home directory half-activated.
-        let obstacles = self.find_activation_obstacles_with_home(resolved_files, home_dir);
+        // and leave the home directory half-activated. Plain activation removes
+        // nothing first, so even a tracked ancestor link is an obstacle here.
+        let obstacles = self.find_activation_obstacles_with_home(resolved_files, home_dir, false);
         if !obstacles.is_empty() {
             anyhow::bail!(
                 "Cannot activate '{profile_name}': {} path(s) would block the links. \
@@ -443,20 +444,24 @@ impl SymlinkManager {
     /// Only real obstacles are reported: an ancestor of a link target that is a file,
     /// a dangling symlink, a symlink to a file, or a symlink into the dotfiles repo
     /// (the new link would then point at itself). Symlinked ancestor directories
-    /// that resolve elsewhere are fine, and so are ancestors this manager tracks:
-    /// they are removed before the new links are created.
+    /// that resolve elsewhere are fine. An ancestor this manager tracks is exempt
+    /// only when the caller removes tracked links first (profile switching);
+    /// plain activation leaves them in place, so it reports them as obstacles too.
     pub fn find_activation_obstacles(
         &self,
         resolved_files: &[crate::utils::profile_manifest::ResolvedFile],
     ) -> Vec<ActivationObstacle> {
         let home_dir = crate::utils::get_home_dir();
-        self.find_activation_obstacles_with_home(resolved_files, &home_dir)
+        // Callers of this public check run it before removing the old
+        // profile's links, so tracked ancestor links are not obstacles.
+        self.find_activation_obstacles_with_home(resolved_files, &home_dir, true)
     }
 
     fn find_activation_obstacles_with_home(
         &self,
         resolved_files: &[crate::utils::profile_manifest::ResolvedFile],
         home_dir: &Path,
+        tracked_links_removed_first: bool,
     ) -> Vec<ActivationObstacle> {
         let repo_real =
             fs::canonicalize(&self.repo_path).unwrap_or_else(|_| self.repo_path.clone());
@@ -478,7 +483,9 @@ impl SymlinkManager {
                     break; // missing from here down: it will be created
                 };
                 let reason = if meta.file_type().is_symlink() {
-                    if self.tracking.symlinks.iter().any(|s| s.target == ancestor) {
+                    if tracked_links_removed_first
+                        && self.tracking.symlinks.iter().any(|s| s.target == ancestor)
+                    {
                         break; // our own link: removed before activation
                     }
                     match fs::metadata(&ancestor) {
@@ -2055,7 +2062,7 @@ mod tests {
         std::os::unix::fs::symlink(home.join("gone"), home.join(".ssh/config.d")).unwrap();
 
         let found = manager
-            .find_activation_obstacles_with_home(&resolved(".ssh/config.d/leonardo.conf"), home);
+            .find_activation_obstacles_with_home(&resolved(".ssh/config.d/leonardo.conf"), home, true);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].blocker, home.join(".ssh/config.d"));
         assert!(found[0].reason.contains("dangling"));
@@ -2071,7 +2078,7 @@ mod tests {
         std::os::unix::fs::symlink(&repo_dir, home.join(".ssh/config.d")).unwrap();
 
         let found = manager
-            .find_activation_obstacles_with_home(&resolved(".ssh/config.d/leonardo.conf"), home);
+            .find_activation_obstacles_with_home(&resolved(".ssh/config.d/leonardo.conf"), home, true);
         assert_eq!(found.len(), 1);
         assert!(found[0].reason.contains("point at itself"));
     }
@@ -2082,7 +2089,7 @@ mod tests {
         let home = temp_dir.path();
         fs::write(home.join(".config"), b"not a dir").unwrap();
 
-        let found = manager.find_activation_obstacles_with_home(&resolved(".config/a.toml"), home);
+        let found = manager.find_activation_obstacles_with_home(&resolved(".config/a.toml"), home, true);
         assert_eq!(found.len(), 1);
         assert!(found[0].reason.contains("not a directory"));
     }
@@ -2101,7 +2108,7 @@ mod tests {
         for path in [".config/new/a.toml", ".missing/b", ".local/c", ".zshrc"] {
             assert!(
                 manager
-                    .find_activation_obstacles_with_home(&resolved(path), home)
+                    .find_activation_obstacles_with_home(&resolved(path), home, true)
                     .is_empty(),
                 "unexpected obstacle for {path}"
             );
@@ -2140,6 +2147,40 @@ mod tests {
             "expected Failed when nothing was restored, got {:?}",
             ops[0].status
         );
+    }
+
+    #[test]
+    fn test_activation_refuses_a_tracked_ancestor_link_it_would_not_remove() {
+        let (temp_dir, mut manager) = setup_test_env();
+        let home = temp_dir.path();
+        let repo_dir = temp_dir.path().join("dotstate/p/.ssh/config.d");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(&repo_dir, home.join(".ssh/config.d")).unwrap();
+
+        // The ancestor link is tracked (stale tracking from an older manifest).
+        manager.tracking.symlinks.push(TrackedSymlink {
+            target: home.join(".ssh/config.d"),
+            source: repo_dir.clone(),
+            created_at: Utc::now(),
+            backup: None,
+        });
+
+        // A plain activation removes nothing before creating, so the tracked
+        // ancestor must be reported as an obstacle up front instead of
+        // failing part-way through the links.
+        let err = manager
+            .activate_resolved_with_home(
+                "p",
+                &resolved(".ssh/config.d/leonardo.conf"),
+                home,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("would block"), "{err}");
+
+        // Nothing was changed: the ancestor link is still in place.
+        let meta = fs::symlink_metadata(home.join(".ssh/config.d")).unwrap();
+        assert!(meta.is_symlink());
     }
 
     // More tests would go here...
