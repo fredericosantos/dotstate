@@ -10,6 +10,12 @@ try {
     const m = content.match(/^version\s*=\s*"([^"]+)"/m);
     if (m) version = m[1];
 } catch {}
+
+// Version that the "current" block below describes. Update both together.
+const NOTES_VERSION = '0.4.5';
+if (version !== NOTES_VERSION) {
+    throw new Error(`changelog.astro: Cargo.toml is v${version}, but the "current" block describes v${NOTES_VERSION}. Update the block from CHANGELOG.md.`);
+}
 ---
 
 <DocsLayout
@@ -24,8 +30,6 @@ try {
         For the source of truth, see <a href="https://github.com/serkanyersen/dotstate/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">CHANGELOG.md</a>.
     </p>
 
-    <!-- The "current" block must match the latest entry in CHANGELOG.md.
-         When Cargo.toml's version bumps, update the date and notes below too. -->
     <div class="release reveal">
         <div class="ver">
             <div class="tag current">v{version}</div>
