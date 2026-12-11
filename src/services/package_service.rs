@@ -30,8 +30,6 @@ pub enum PackageCheckStatus {
 pub struct PackageCheckResult {
     /// The status of the package.
     pub status: PackageCheckStatus,
-    /// Whether a fallback method was used to check.
-    pub used_fallback: bool,
 }
 
 /// Result of validating a package.
@@ -261,25 +259,12 @@ impl PackageService {
     ///
     /// # Returns
     ///
-    /// Result of the check including status and whether fallback was used.
+    /// The result of the check: the package's installation status.
     pub fn check_package(package: &Package) -> PackageCheckResult {
         match PackageInstaller::check_exists(package) {
-            Ok((true, check_cmd, _out)) => {
-                // Heuristic: if command is "which ...", used_fallback is false.
-                // Otherwise (manager check or custom check), it is true.
-                let used_fallback = check_cmd
-                    .as_ref()
-                    .is_some_and(|cmd| !cmd.starts_with("which "));
-
-                debug!(
-                    "Package {} found (used_fallback: {})",
-                    package.name, used_fallback
-                );
-                PackageCheckResult {
-                    status: PackageCheckStatus::Installed,
-                    used_fallback,
-                }
-            }
+            Ok((true, _, _)) => PackageCheckResult {
+                status: PackageCheckStatus::Installed,
+            },
             Ok((false, _, _)) => {
                 // Package not found - check if manager is installed
                 if PackageManagerImpl::is_manager_installed(&package.manager) {
@@ -289,7 +274,6 @@ impl PackageService {
                     );
                     PackageCheckResult {
                         status: PackageCheckStatus::NotInstalled,
-                        used_fallback: false,
                     }
                 } else {
                     warn!(
@@ -301,7 +285,6 @@ impl PackageService {
                             "Package not found and package manager '{:?}' is not installed",
                             package.manager
                         )),
-                        used_fallback: false,
                     }
                 }
             }
@@ -309,7 +292,6 @@ impl PackageService {
                 warn!("Error checking package {}: {}", package.name, e);
                 PackageCheckResult {
                     status: PackageCheckStatus::Error(format!("Error checking package: {e}")),
-                    used_fallback: false,
                 }
             }
         }
