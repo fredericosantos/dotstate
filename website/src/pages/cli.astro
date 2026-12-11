@@ -156,9 +156,8 @@ import DocsLayout from '../layouts/DocsLayout.astro';
         <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
         <tbody>
             <tr><td><code>0</code></td><td>Success.</td></tr>
-            <tr><td><code>1</code></td><td>General error (invalid arguments, missing file, etc).</td></tr>
-            <tr><td><code>2</code></td><td>Configuration or repository error.</td></tr>
-            <tr><td><code>3</code></td><td>Network or git remote error.</td></tr>
+            <tr><td><code>1</code></td><td>Runtime error — configuration, repository, or file problems (e.g. "Repository not configured").</td></tr>
+            <tr><td><code>2</code></td><td>Invalid arguments — an unknown command or flag, or a missing value (clap usage error).</td></tr>
         </tbody>
     </table>
 
