@@ -13,7 +13,11 @@ use std::path::{Path, PathBuf};
 /// Type of conflict detected when moving to common
 #[derive(Debug, Clone)]
 pub enum MoveToCommonConflict {
-    /// Same file path exists in another profile with identical content
+    /// Same file path exists in another profile with identical content.
+    ///
+    /// Also covers the case where the other profile lists the path in its
+    /// manifest but the file is absent on disk: there is nothing to compare
+    /// and nothing to lose, and the cleanup removes the stale entry.
     SameContentInProfile { profile_name: String },
     /// Same file path exists in another profile with different content
     DifferentContentInProfile {
@@ -157,8 +161,11 @@ pub fn validate_move_to_common(
                     }
                 }
             } else {
-                // File is in manifest but doesn't exist on disk - treat as same content
-                // (likely was synced on another machine)
+                // Manifest entry with no file on disk. No content
+                // comparison happens: there is nothing to compare and
+                // nothing to lose. Report it as SameContentInProfile (the
+                // cleanup removes the stale manifest entry, which is the
+                // repair) - the variant doc states this case explicitly.
                 profiles_to_cleanup.push(profile.name.clone());
                 conflicts.push(MoveToCommonConflict::SameContentInProfile {
                     profile_name: profile.name.clone(),
