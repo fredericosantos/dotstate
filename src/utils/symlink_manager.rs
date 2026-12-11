@@ -352,6 +352,11 @@ impl SymlinkManager {
         let common_path = self.repo_path.join("common");
         if common_path.exists() {
             let home_dir = crate::utils::get_home_dir();
+            // Canonicalize for the containment check below (see
+            // is_our_symlink): the repo may be reached through a symlink,
+            // and the link target may be stored in canonical form.
+            let common_real =
+                fs::canonicalize(&common_path).unwrap_or_else(|_| common_path.clone());
 
             // Recursively collect all files in common directory
             fn collect_common_files(dir: &Path, base: &Path, files: &mut Vec<PathBuf>) {
@@ -388,7 +393,9 @@ impl SymlinkManager {
                             link_target
                         };
 
-                        if resolved.starts_with(&common_path) {
+                        let resolved_real = fs::canonicalize(&resolved).unwrap_or(resolved);
+
+                        if resolved_real.starts_with(&common_real) {
                             // Check if we already processed this in tracked symlinks
                             let already_processed =
                                 operations.iter().any(|op| op.target == target_path);
@@ -577,7 +584,11 @@ impl SymlinkManager {
         }
 
         // Second check: does it point to our repo?
-        // This catches untracked symlinks that were created before tracking was implemented
+        // This catches untracked symlinks that were created before tracking was implemented.
+        // Canonicalize both sides, like find_activation_obstacles and
+        // linked_into_repo do: the repo may be reached through a symlink (or
+        // the link target may be stored canonicalized), and a lexical
+        // comparison would call our own link "not ours".
         if let Ok(link_target) = fs::read_link(path) {
             let resolved = if link_target.is_absolute() {
                 link_target
@@ -587,7 +598,11 @@ impl SymlinkManager {
                 link_target
             };
 
-            if resolved.starts_with(&self.repo_path) {
+            let repo_real =
+                fs::canonicalize(&self.repo_path).unwrap_or_else(|_| self.repo_path.clone());
+            let resolved_real = fs::canonicalize(&resolved).unwrap_or(resolved);
+
+            if resolved_real.starts_with(&repo_real) {
                 return Ok(true);
             }
         }
@@ -1170,24 +1185,28 @@ impl SymlinkManager {
             operations.push(remove_op);
 
             // Create new symlink pointing to new source
-            let create_op =
-                match self.create_symlink(&new_source, &symlink.target, &relative_name) {
-                    Ok(op) => op,
-                    Err(e) => {
-                        // The old link is already gone: drop its entry so
-                        // tracking does not claim a link that no longer
-                        // exists, then fail.
-                        self.tracking.symlinks.retain(|s| s.target != symlink.target);
-                        let _ = self.save_tracking();
-                        return Err(e.context(format!(
-                            "Failed to re-link {:?} after renaming the profile",
-                            symlink.target
-                        )));
-                    }
-                };
+            let create_op = match self.create_symlink(&new_source, &symlink.target, &relative_name)
+            {
+                Ok(op) => op,
+                Err(e) => {
+                    // The old link is already gone: drop its entry so
+                    // tracking does not claim a link that no longer
+                    // exists, then fail.
+                    self.tracking
+                        .symlinks
+                        .retain(|s| s.target != symlink.target);
+                    let _ = self.save_tracking();
+                    return Err(e.context(format!(
+                        "Failed to re-link {:?} after renaming the profile",
+                        symlink.target
+                    )));
+                }
+            };
 
             // Replace this target's entry with one that matches the disk.
-            self.tracking.symlinks.retain(|s| s.target != symlink.target);
+            self.tracking
+                .symlinks
+                .retain(|s| s.target != symlink.target);
             if matches!(
                 create_op.status,
                 OperationStatus::Success | OperationStatus::Skipped(_)
@@ -1910,8 +1929,11 @@ mod tests {
         fs::create_dir_all(home.join(".ssh")).unwrap();
         std::os::unix::fs::symlink(home.join("gone"), home.join(".ssh/config.d")).unwrap();
 
-        let found = manager
-            .find_activation_obstacles_with_home(&resolved(".ssh/config.d/leonardo.conf"), home, true);
+        let found = manager.find_activation_obstacles_with_home(
+            &resolved(".ssh/config.d/leonardo.conf"),
+            home,
+            true,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].blocker, home.join(".ssh/config.d"));
         assert!(found[0].reason.contains("dangling"));
@@ -1926,8 +1948,11 @@ mod tests {
         fs::create_dir_all(home.join(".ssh")).unwrap();
         std::os::unix::fs::symlink(&repo_dir, home.join(".ssh/config.d")).unwrap();
 
-        let found = manager
-            .find_activation_obstacles_with_home(&resolved(".ssh/config.d/leonardo.conf"), home, true);
+        let found = manager.find_activation_obstacles_with_home(
+            &resolved(".ssh/config.d/leonardo.conf"),
+            home,
+            true,
+        );
         assert_eq!(found.len(), 1);
         assert!(found[0].reason.contains("point at itself"));
     }
@@ -1938,7 +1963,8 @@ mod tests {
         let home = temp_dir.path();
         fs::write(home.join(".config"), b"not a dir").unwrap();
 
-        let found = manager.find_activation_obstacles_with_home(&resolved(".config/a.toml"), home, true);
+        let found =
+            manager.find_activation_obstacles_with_home(&resolved(".config/a.toml"), home, true);
         assert_eq!(found.len(), 1);
         assert!(found[0].reason.contains("not a directory"));
     }
@@ -2019,11 +2045,7 @@ mod tests {
         // ancestor must be reported as an obstacle up front instead of
         // failing part-way through the links.
         let err = manager
-            .activate_resolved_with_home(
-                "p",
-                &resolved(".ssh/config.d/leonardo.conf"),
-                home,
-            )
+            .activate_resolved_with_home("p", &resolved(".ssh/config.d/leonardo.conf"), home)
             .unwrap_err();
         assert!(err.to_string().contains("would block"), "{err}");
 

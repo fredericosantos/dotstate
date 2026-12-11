@@ -183,8 +183,12 @@ fn renaming_an_inactive_parent_updates_links_inherited_by_the_active_child() -> 
     env.assert_symlink_points_to(".vimrc", &env.profile_file_path("macos", ".vimrc"));
 
     // Rename the parent while the child is active.
-    let new_name =
-        dotstate::services::ProfileService::rename_profile(&env.repo_path, "macos", "macos2", false)?;
+    let new_name = dotstate::services::ProfileService::rename_profile(
+        &env.repo_path,
+        "macos",
+        "macos2",
+        false,
+    )?;
     assert_eq!(new_name, "macos2");
 
     // The inherited link must point into the renamed folder, not dangle.
@@ -265,10 +269,7 @@ fn ensuring_adopted_links_records_the_active_profile() -> Result<()> {
         .build()?;
 
     // Correct links made by hand, with no tracking and no active profile.
-    env.create_symlink_without_tracking(
-        ".gitconfig",
-        &env.profile_file_path("p", ".gitconfig"),
-    )?;
+    env.create_symlink_without_tracking(".gitconfig", &env.profile_file_path("p", ".gitconfig"))?;
 
     // What `dotstate sync` runs after a pull: ensure the profile's files ...
     dotstate::services::ProfileService::ensure_profile_symlinks(&env.repo_path, "p", false)?;
@@ -323,13 +324,55 @@ fn doctor_fix_reactivation_backs_up_when_backups_are_enabled() -> Result<()> {
 
     // The re-activation replaced the real file at home: the original must
     // have been copied into a backup session first.
-    let sessions: Vec<_> = fs::read_dir(&env.backup_dir)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let sessions: Vec<_> =
+        fs::read_dir(&env.backup_dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
     assert!(
         !sessions.is_empty(),
         "doctor --fix re-activated without backing up the file it replaced"
     );
     let backup = fs::read_to_string(sessions[0].path().join(".zshrc"))?;
     assert_eq!(backup, "user original");
+    Ok(())
+}
+
+// ============================================================================
+// Finding 19: repo containment must be compared canonically, not lexically
+// ============================================================================
+
+#[test]
+fn deactivate_removes_a_canonical_form_untracked_common_link_when_the_repo_is_a_symlink(
+) -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("p")
+        .with_common_file(".gitconfig", "common gitconfig")
+        .with_env_override()
+        .build()?;
+
+    // Reach the repo through a symlink: the manager's repo_path is the link,
+    // while the untracked home link stores the canonical (real) target — the
+    // situation when the link was made while the repo was addressed by its
+    // real path. A lexical starts_with call would say "not ours" and skip it.
+    let repo_link = env.repo_path.parent().unwrap().join("repo-link");
+    std::os::unix::fs::symlink(&env.repo_path, &repo_link)?;
+
+    let real_repo = fs::canonicalize(&env.repo_path)?;
+    let home_link = env.home_path(".gitconfig");
+    std::os::unix::fs::symlink(real_repo.join("common/.gitconfig"), &home_link)?;
+
+    let mut manager =
+        SymlinkManager::new_with_config_dir(repo_link, false, env.config_dir.join("fresh-config"))?;
+    let operations = manager.deactivate_profile_with_restore("p", true)?;
+
+    assert!(
+        operations
+            .iter()
+            .any(|op| op.target == home_link && matches!(op.status, OperationStatus::Success)),
+        "untracked common link was not removed: {operations:?}"
+    );
+    env.assert_home_regular_file(".gitconfig");
+    let content = env
+        .home_file_content(".gitconfig")
+        .ok_or_else(|| anyhow::anyhow!("home file missing after restore"))?;
+    assert_eq!(content, "common gitconfig");
     Ok(())
 }
