@@ -39,12 +39,13 @@ pub fn validate_profile_name(name: &str, existing_profiles: &[String]) -> Result
         bail!("Profile name cannot be empty");
     }
 
-    // Check length
-    if trimmed.len() > MAX_NAME_LENGTH {
+    // Check length (in characters, the unit sanitize_profile_name truncates to)
+    let char_count = trimmed.chars().count();
+    if char_count > MAX_NAME_LENGTH {
         bail!(
             "Profile name must be {} characters or less (got {})",
             MAX_NAME_LENGTH,
-            trimmed.len()
+            char_count
         );
     }
 
@@ -123,7 +124,7 @@ pub fn is_safe_profile_name(name: &str) -> bool {
     let trimmed = name.trim();
 
     !trimmed.is_empty()
-        && trimmed.len() <= MAX_NAME_LENGTH
+        && trimmed.chars().count() <= MAX_NAME_LENGTH
         && !trimmed.starts_with('.')
         && trimmed
             .chars()
@@ -202,6 +203,25 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_name_counts_characters_not_bytes() {
+        let existing = vec![];
+
+        // 50 two-byte characters = 50 chars but 100 bytes: must be valid, the
+        // unit the doc and sanitize_profile_name (chars) both use.
+        let unicode_name = "é".repeat(50);
+        assert!(validate_profile_name(&unicode_name, &existing).is_ok());
+
+        // 51 characters must be invalid.
+        let too_long = "é".repeat(51);
+        assert!(validate_profile_name(&too_long, &existing).is_err());
+
+        // The sanitize -> validate pipeline must not reject its own output.
+        let sanitized = sanitize_profile_name(&"é".repeat(60));
+        assert_eq!(sanitized.chars().count(), MAX_NAME_LENGTH);
+        assert!(validate_profile_name(&sanitized, &existing).is_ok());
+    }
+
+    #[test]
     fn test_is_safe_name() {
         assert!(is_safe_profile_name("Personal-Mac"));
         assert!(is_safe_profile_name("Work_Linux"));
@@ -215,5 +235,9 @@ mod tests {
 
         let long_name = "a".repeat(51);
         assert!(!is_safe_profile_name(&long_name));
+
+        // Length is counted in characters, like validate_profile_name.
+        assert!(is_safe_profile_name(&"é".repeat(50)));
+        assert!(!is_safe_profile_name(&"é".repeat(51)));
     }
 }
