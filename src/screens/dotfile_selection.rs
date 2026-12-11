@@ -1169,13 +1169,13 @@ impl DotfileSelectionScreen {
                 _ => None,
             });
 
-        let move_text = selected_dotfile.map_or("Move", |dotfile| {
-            if dotfile.is_common {
-                "Move to Profile"
-            } else {
-                "Move to Common"
-            }
-        });
+        // The Move entry, omitted for inherited files (Move is refused there).
+        let move_part = match selected_dotfile {
+            None => format!(" | {}: Move", k(crate::keymap::Action::Move)),
+            Some(dotfile) => move_footer_label(dotfile)
+                .map(|label| format!(" | {}: {label}", k(crate::keymap::Action::Move)))
+                .unwrap_or_default(),
+        };
 
         let is_custom_selected =
             selected_dotfile.is_some_and(|dotfile| dotfile.is_custom && !dotfile.synced);
@@ -1187,11 +1187,9 @@ impl DotfileSelectionScreen {
         };
 
         let footer_text = format!(
-            "Tab: Focus | {}: Navigate | Space/{}: Toggle | {}: {} | {}: Add Custom | {}: Backup ({}){} | {}: Back",
+            "Tab: Focus | {}: Navigate | Space/{}: Toggle{move_part} | {}: Add Custom | {}: Backup ({}){} | {}: Back",
              config.keymap.navigation_display(),
              k(crate::keymap::Action::Confirm),
-             k(crate::keymap::Action::Move),
-             move_text,
              k(crate::keymap::Action::Create),
              k(crate::keymap::Action::ToggleBackup),
              backup_status,
@@ -2278,6 +2276,18 @@ fn apply_remove_change(
     }
 }
 
+/// The Move footer entry for a selected file: `None` when the Move action is
+/// always refused for it — inherited files are read-only in this list.
+fn move_footer_label(dotfile: &Dotfile) -> Option<&'static str> {
+    if dotfile.inherited_from.is_some() {
+        None
+    } else if dotfile.is_common {
+        Some("Move to Profile")
+    } else {
+        Some("Move to Common")
+    }
+}
+
 /// The profiles whose stored copies a confirmed move deletes.
 ///
 /// Identical copies are always in the list (the plain dialog names them);
@@ -2684,6 +2694,24 @@ mod tests {
         assert!(
             matches!(action, ScreenAction::MoveToCommon { .. }),
             "{action:?}"
+        );
+    }
+
+    #[test]
+    fn footer_omits_the_move_entry_for_inherited_files() {
+        // Inherited files are read-only here: Move is always refused, so the
+        // footer must not offer it.
+        assert_eq!(
+            move_footer_label(&dotfile(".a", false, Some("macos"))),
+            None
+        );
+        assert_eq!(
+            move_footer_label(&dotfile(".a", true, None)),
+            Some("Move to Profile")
+        );
+        assert_eq!(
+            move_footer_label(&dotfile(".a", false, None)),
+            Some("Move to Common")
         );
     }
 
