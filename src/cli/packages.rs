@@ -782,7 +782,7 @@ fn cmd_check(profile: Option<String>, common: bool) -> Result<()> {
             "Cannot check installation status for non-active profile '{profile_name}'"
         ));
         println!("   Packages may be for a different system. Use 'list' to view packages.");
-        return Ok(());
+        std::process::exit(1);
     }
 
     let packages = PackageService::get_resolved_packages(&ctx.config.repo_path, &profile_name)?;
@@ -886,7 +886,7 @@ fn cmd_install(profile: Option<String>, verbose: bool, common: bool) -> Result<(
             "Cannot install packages for non-active profile '{profile_name}'"
         ));
         println!("   Switch to this profile first or install manually on the target system.");
-        return Ok(());
+        std::process::exit(1);
     }
 
     let packages = PackageService::get_resolved_packages(&ctx.config.repo_path, &profile_name)?;
