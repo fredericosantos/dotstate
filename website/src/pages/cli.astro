@@ -92,26 +92,26 @@ import DocsLayout from '../layouts/DocsLayout.astro';
     <h2 class="reveal">Packages</h2>
     <div class="cmdlist reveal">
         <div class="grp">
-            <h4>Per-profile packages</h4>
+            <h4>Per-profile and common packages</h4>
             <div class="row">
                 <code>dotstate packages list</code>
-                <div class="desc">List packages for a profile with installation status.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>-v, --verbose</code> detailed info</span></div>
+                <div class="desc">List packages for a profile with installation status.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> list the packages shared across all profiles &nbsp; <code>-v, --verbose</code> detailed info</span></div>
             </div>
             <div class="row">
                 <code>dotstate packages add</code>
-                <div class="desc">Add a package to a profile. Interactive, or via flags. Example: <code>dotstate packages add -n ripgrep -m brew -b rg</code>.<span class="flag"><code>-n, --name</code> package name &nbsp; <code>-m, --manager</code> package manager &nbsp; <code>-b, --binary</code> binary name</span></div>
+                <div class="desc">Add a package to a profile. Interactive, or via flags. Example: <code>dotstate packages add -n ripgrep -m brew -b rg</code>.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> add to the list shared across all profiles &nbsp; <code>-n, --name</code> package name &nbsp; <code>-m, --manager</code> package manager &nbsp; <code>-b, --binary</code> binary name</span></div>
             </div>
             <div class="row">
                 <code>dotstate packages remove</code>
-                <div class="desc">Remove a package from a profile.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
+                <div class="desc">Remove a package from a profile.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> remove from the list shared across all profiles &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
             </div>
             <div class="row">
                 <code>dotstate packages check</code>
-                <div class="desc">Check installation status of all tracked packages.<span class="flag"><code>-p, --profile</code> target profile</span></div>
+                <div class="desc">Check installation status of all tracked packages.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> check the list shared across all profiles</span></div>
             </div>
             <div class="row">
                 <code>dotstate packages install</code>
-                <div class="desc">Install all missing packages for a profile.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>-v, --verbose</code> show install output</span></div>
+                <div class="desc">Install all missing packages for a profile.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> install missing packages from the list shared across all profiles &nbsp; <code>-v, --verbose</code> show install output</span></div>
             </div>
         </div>
     </div>

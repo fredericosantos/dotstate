@@ -18,7 +18,9 @@ import DocsLayout from '../layouts/DocsLayout.astro';
     <p class="reveal">
         A package is a tuple: a <strong>name</strong>, a <strong>manager</strong> (how to install it), and optionally a
         <strong>binary name</strong> (how to detect it, if different from the package name — e.g. Homebrew's <code>ripgrep</code> ships <code>rg</code>).
-        Each profile keeps its own list. <a href="/profiles">Inheritance</a> applies: a child profile automatically
+        Each profile keeps its own list, and a shared <code>common</code> list applies to every profile — any
+        <code>packages</code> command takes <code>--common</code> to work on that list instead of a profile's.
+        <a href="/profiles">Inheritance</a> applies: a child profile automatically
         includes its parent's packages.
     </p>
 
