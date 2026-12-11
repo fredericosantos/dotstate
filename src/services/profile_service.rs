@@ -1116,8 +1116,7 @@ mod tests {
             env.home().join("blocked").join("file"),
         ));
 
-        let outcome =
-            ProfileService::rename_profile(&repo, "work", "renamed", false).unwrap();
+        let outcome = ProfileService::rename_profile(&repo, "work", "renamed", false).unwrap();
 
         // The rename is already persisted, so it must not be reported as a
         // failure — the caller would keep its config on the old name. The
@@ -1148,8 +1147,7 @@ mod tests {
         let target = env.home().join(".config").join("file");
         env.write_tracking(&tracked_link(&repo, ".config/file", target.clone()));
 
-        let outcome =
-            ProfileService::rename_profile(&repo, "work", "renamed", false).unwrap();
+        let outcome = ProfileService::rename_profile(&repo, "work", "renamed", false).unwrap();
         assert_eq!(outcome.name, "renamed");
         assert!(outcome.symlink_error.is_none());
 
