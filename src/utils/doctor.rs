@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -1986,7 +1987,16 @@ impl Doctor {
                 // from the repo folders.
                 let manifest_path = ProfileManifest::manifest_path(&self.config.repo_path);
                 if manifest_path.exists() {
-                    let aside = manifest_path.with_extension("toml.corrupt");
+                    // Never overwrite an earlier aside copy: if the fixed
+                    // name is taken, append a counter until the name is
+                    // free, so every failed run keeps its own copy.
+                    let base = manifest_path.with_extension("toml.corrupt");
+                    let mut aside = base.clone();
+                    let mut n = 1;
+                    while aside.exists() {
+                        aside = PathBuf::from(format!("{}-{}", base.display(), n));
+                        n += 1;
+                    }
                     fs::rename(&manifest_path, &aside)
                         .context("Failed to move the corrupt manifest aside")?;
                 }

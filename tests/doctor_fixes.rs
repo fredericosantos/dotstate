@@ -427,6 +427,54 @@ fn doctor_fix_rebuild_manifest_replaces_corrupt_file_and_keeps_copy() -> Result<
     Ok(())
 }
 
+/// Finding 5 (review round 2): the aside copy must never overwrite an
+/// earlier saved copy. The fixed `.toml.corrupt` name would silently
+/// replace the file a previous failed run moved aside; the new corrupt
+/// manifest has to get a name that does not exist yet.
+#[test]
+fn doctor_fix_rebuild_manifest_keeps_an_earlier_corrupt_copy() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_synced_file("work", ".zshrc", "stored content")
+        .with_env_override()
+        .build()?;
+
+    // Corrupt the manifest: garbage that cannot be parsed.
+    let manifest_path = env.repo_path.join(".dotstate-profiles.toml");
+    let garbage = "this is = = not valid toml {{{";
+    std::fs::write(&manifest_path, garbage)?;
+
+    // Simulate an earlier failed run: the fixed aside name already holds
+    // an older corrupt copy with known content.
+    let aside = manifest_path.with_extension("toml.corrupt");
+    std::fs::write(&aside, "earlier corrupt copy")?;
+
+    let config = doctor_config(&env, "work", false);
+    let _report = run_doctor(config, true)?;
+
+    // The earlier copy is untouched.
+    assert_eq!(
+        std::fs::read_to_string(&aside)?,
+        "earlier corrupt copy",
+        "the fix must never overwrite an earlier aside copy"
+    );
+
+    // The new corrupt manifest got its own numbered aside copy.
+    let numbered = env.repo_path.join(".dotstate-profiles.toml.corrupt-1");
+    assert_eq!(
+        std::fs::read_to_string(&numbered)?,
+        garbage,
+        "the second corrupt copy must be saved under a fresh name"
+    );
+
+    // The manifest was rebuilt.
+    let manifest = env.load_manifest()?;
+    assert!(manifest.profiles.iter().any(|p| p.name == "work"));
+
+    Ok(())
+}
+
 /// Finding 4: a successful fix must clear the issue it repaired, so the
 /// summary, verdict and exit code stop reporting it. Here a real file sits
 /// where a tracked symlink belongs (an Error); the fix recreates the link.
