@@ -155,9 +155,19 @@ impl StorageSetupService {
 
         match client.get_user().await {
             Ok(user) => {
-                let repo_exists = client
-                    .repo_exists(&user.login, &setup_data.repo_name)
-                    .await?;
+                // A transient API error here must not propagate as a channel
+                // error: no local repo exists yet, so fail cleanly without
+                // cleanup.
+                let repo_exists = match client.repo_exists(&user.login, &setup_data.repo_name).await
+                {
+                    Ok(exists) => exists,
+                    Err(e) => {
+                        return Ok(StepResult::Failed {
+                            error_message: format!("Failed to check repository: {e}"),
+                            cleanup_repo: false,
+                        });
+                    }
+                };
 
                 setup_data.username = Some(user.login);
                 setup_data.repo_exists = Some(repo_exists);
@@ -246,6 +256,9 @@ impl StorageSetupService {
                 };
 
                 setup_data.is_new_repo = false; // Cloned repos are not new
+                                                // Record whether this setup run created the local directory:
+                                                // only then may cleanup delete it on a later failure.
+                setup_data.created_local_dir = !was_existing;
 
                 Ok(StepResult::Continue {
                     next_step: GitHubSetupStep::DiscoveringProfiles,
@@ -325,6 +338,11 @@ impl StorageSetupService {
         let default_branch_clone = default_branch.to_string();
         let active_profile_clone = active_profile.to_string();
 
+        // Capture before the blocking call: only a directory that did not
+        // exist beforehand was created by this setup run, and only that
+        // directory may be deleted if the step fails.
+        let dir_created_by_setup = !repo_path.exists();
+
         // Clone values for use in status message after the blocking call
         let username_for_status = username.clone();
         let repo_name_for_status = repo_name.clone();
@@ -345,6 +363,7 @@ impl StorageSetupService {
         match init_result {
             Ok(_default_profile_name) => {
                 setup_data.is_new_repo = true;
+                setup_data.created_local_dir = dir_created_by_setup;
 
                 Ok(StepResult::Continue {
                     next_step: GitHubSetupStep::DiscoveringProfiles,
@@ -357,7 +376,9 @@ impl StorageSetupService {
             }
             Err(e) => Ok(StepResult::Failed {
                 error_message: format!("{e}"),
-                cleanup_repo: true,
+                // Delete only what this step created; a directory that
+                // already existed belongs to the user.
+                cleanup_repo: dir_created_by_setup,
             }),
         }
     }
@@ -480,7 +501,9 @@ impl StorageSetupService {
             }
             Err(e) => Ok(StepResult::Failed {
                 error_message: format!("Failed to discover profiles: {e}"),
-                cleanup_repo: true,
+                // The repo may have been cloned over an existing one; delete
+                // only what this setup run created.
+                cleanup_repo: setup_data.created_local_dir,
             }),
         }
     }
@@ -596,20 +619,45 @@ impl StorageSetupService {
         })
     }
 
+    /// Decide whether a failed setup should delete the local repo directory.
+    ///
+    /// The directory may only be deleted when this setup run created it
+    /// (`created_local_dir`): a directory that existed before setup, or a
+    /// repo the clone step reused over an existing one, may hold the user's
+    /// work. Failed steps carry their own decision in
+    /// [`StepResult::Failed`]; this helper covers the channel-error path in
+    /// app.rs, where no step result arrived.
+    pub fn should_cleanup_repo(
+        setup_data: Option<&GitHubSetupData>,
+        failed_step: GitHubSetupStep,
+    ) -> bool {
+        // Complete runs after the repository is fully set up and pushed:
+        // there is nothing half-created to clean up.
+        if matches!(failed_step, GitHubSetupStep::Complete) {
+            return false;
+        }
+        setup_data.is_some_and(|d| d.created_local_dir)
+    }
+
     /// Clean up a failed setup attempt
     ///
     /// This should be called when setup fails to ensure a clean state for retry.
+    ///
+    /// `cleanup_repo` is the effective decision of the failing step (or of
+    /// [`should_cleanup_repo`]): it is `true` only when this setup run
+    /// created the repo directory. Never test `.git` here — every repo has
+    /// one, including repos that existed before setup.
     pub fn cleanup_failed_setup(config: &mut Config, config_path: &Path, cleanup_repo: bool) {
         info!("Cleaning up failed setup state");
 
         // Clean up repo directory if requested and it exists
         if cleanup_repo && config.repo_path.exists() {
-            // Only clean up if it's a dotstate-created repo (has .git)
-            if config.repo_path.join(".git").exists() {
-                info!("Removing partially created repo at {:?}", config.repo_path);
-                if let Err(e) = std::fs::remove_dir_all(&config.repo_path) {
-                    warn!("Failed to clean up repo directory: {}", e);
-                }
+            info!(
+                "Removing repo directory created by the failed setup at {:?}",
+                config.repo_path
+            );
+            if let Err(e) = std::fs::remove_dir_all(&config.repo_path) {
+                warn!("Failed to clean up repo directory: {}", e);
             }
         }
 
@@ -640,6 +688,7 @@ mod tests {
                 is_private: true,
                 delay_until: None,
                 is_new_repo: false,
+                created_local_dir: false,
             },
             status_message: "Testing...".to_string(),
             delay_ms: Some(500),
@@ -670,5 +719,82 @@ mod tests {
             }
             _ => panic!("Expected Failed variant"),
         }
+    }
+
+    fn setup_data(created_local_dir: bool) -> GitHubSetupData {
+        GitHubSetupData {
+            token: "test".to_string(),
+            repo_name: "test-repo".to_string(),
+            username: None,
+            repo_exists: None,
+            is_private: true,
+            delay_until: None,
+            is_new_repo: false,
+            created_local_dir,
+        }
+    }
+
+    /// `cleanup_repo` is the effective decision made by the failing step (or
+    /// by the recorded `created_local_dir` state): `false` must never delete,
+    /// `true` must delete even a plain directory the setup half-created
+    /// before `git init` ran (the old `.git` check could not delete those).
+    #[test]
+    fn test_cleanup_failed_setup_deletes_only_when_told_to() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_path = tmp.path().join("storage");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        std::fs::write(repo_path.join("half-created.txt"), "x").unwrap();
+        let config_path = tmp.path().join("config.toml");
+
+        // cleanup_repo = false: the directory must survive; it may hold the
+        // user's work.
+        let mut config = Config {
+            repo_path: repo_path.clone(),
+            ..Default::default()
+        };
+        StorageSetupService::cleanup_failed_setup(&mut config, &config_path, false);
+        assert!(
+            repo_path.exists(),
+            "cleanup_repo=false must not delete the directory"
+        );
+        assert!(repo_path.join("half-created.txt").exists());
+
+        // cleanup_repo = true: the setup created this directory, so removing
+        // it restores a clean state for retry.
+        let mut config = Config {
+            repo_path: repo_path.clone(),
+            ..Default::default()
+        };
+        StorageSetupService::cleanup_failed_setup(&mut config, &config_path, true);
+        assert!(
+            !repo_path.exists(),
+            "cleanup_repo=true must remove the directory"
+        );
+    }
+
+    /// The channel-error path in app.rs has no step result, so it decides
+    /// from the recorded setup state: only a directory this setup run
+    /// created may be deleted, and never after `Complete`.
+    #[test]
+    fn test_should_cleanup_repo_helper() {
+        assert!(StorageSetupService::should_cleanup_repo(
+            Some(&setup_data(true)),
+            GitHubSetupStep::DiscoveringProfiles
+        ));
+        // A repo that existed before setup, or that the clone step reused,
+        // must survive.
+        assert!(!StorageSetupService::should_cleanup_repo(
+            Some(&setup_data(false)),
+            GitHubSetupStep::DiscoveringProfiles
+        ));
+        assert!(!StorageSetupService::should_cleanup_repo(
+            None,
+            GitHubSetupStep::InitializingRepo
+        ));
+        // Complete runs after the repository is fully set up and pushed.
+        assert!(!StorageSetupService::should_cleanup_repo(
+            Some(&setup_data(true)),
+            GitHubSetupStep::Complete
+        ));
     }
 }
