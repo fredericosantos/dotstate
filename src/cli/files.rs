@@ -379,8 +379,8 @@ pub fn cmd_move(
     // sync with the move, the way add and remove do.
     let active = config.active_profile.as_str();
     if from == active || to == active {
-        let mut config = Config::load_or_create(&ctx.config_path)
-            .context("Failed to load configuration")?;
+        let mut config =
+            Config::load_or_create(&ctx.config_path).context("Failed to load configuration")?;
         if from == active {
             config.custom_files.retain(|f| f != path);
         }

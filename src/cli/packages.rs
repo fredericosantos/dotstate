@@ -196,7 +196,9 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!("Options:");
             println!("  -p, --profile <NAME>  Target profile (defaults to active profile)");
             println!("  -y, --yes             Skip confirmation prompt");
-            println!("      --common          Remove from common packages (shared across all profiles)");
+            println!(
+                "      --common          Remove from common packages (shared across all profiles)"
+            );
             println!();
             println!("Examples:");
             println!("  dotstate packages remove ripgrep");

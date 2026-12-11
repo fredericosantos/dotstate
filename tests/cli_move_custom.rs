@@ -51,7 +51,7 @@ fn run(env: &TestEnv, args: &[&str]) -> (bool, String) {
 }
 
 /// "mytool-config" is not a default dotfile path, so the service treats it as
-/// a custom file (SyncService::is_custom_file).
+/// a custom file (`SyncService::is_custom_file`).
 #[test]
 fn move_keeps_custom_files_in_sync_with_the_active_profile() -> Result<()> {
     let env = env()?;

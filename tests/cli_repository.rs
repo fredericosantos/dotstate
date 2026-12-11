@@ -57,10 +57,7 @@ fn repository_reports_when_none_is_configured() -> Result<()> {
 /// A configured repository still prints its location and exits 0.
 #[test]
 fn repository_prints_location_when_configured() -> Result<()> {
-    let env = TestEnv::new()
-        .with_profile("default")
-        .with_git()
-        .build()?;
+    let env = TestEnv::new().with_profile("default").with_git().build()?;
 
     let (ok, out) = run(&env, &["repository"]);
     assert!(ok, "{out}");

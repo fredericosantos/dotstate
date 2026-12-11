@@ -379,9 +379,7 @@ pub fn cmd_deactivate() -> Result<()> {
         println!("{} Successfully deactivated dotstate", icons.success());
         println!("   {restored_count} files restored");
         if skipped_count > 0 {
-            println!(
-                "   {skipped_count} symlinks were already gone or not managed by dotstate"
-            );
+            println!("   {skipped_count} symlinks were already gone or not managed by dotstate");
         }
         println!(
             "{} Dotstate is now deactivated. Use 'dotstate activate' to reactivate.",

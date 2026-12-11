@@ -48,8 +48,8 @@ pub fn cmd_config() -> Result<()> {
 /// Execute the repository command.
 pub fn cmd_repository() -> Result<()> {
     let config_path = crate::utils::get_config_path();
-    let config =
-        crate::config::Config::load_or_create(&config_path).context("Failed to load configuration")?;
+    let config = crate::config::Config::load_or_create(&config_path)
+        .context("Failed to load configuration")?;
 
     // skill.md relies on this command to signal "nothing is set up yet", so
     // report the unconfigured state instead of printing the default path.

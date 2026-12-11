@@ -77,7 +77,10 @@ fn list_still_works_for_other_profiles() -> Result<()> {
 
     let (ok, out) = run(&env, &["packages", "list", "--profile", "other"]);
     assert!(ok, "{out}");
-    assert!(out.contains("No packages configured for profile 'other'"), "{out}");
+    assert!(
+        out.contains("No packages configured for profile 'other'"),
+        "{out}"
+    );
 
     Ok(())
 }
