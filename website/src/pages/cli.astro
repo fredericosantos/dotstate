@@ -37,7 +37,7 @@ import DocsLayout from '../layouts/DocsLayout.astro';
             </div>
             <div class="row">
                 <code>dotstate move &lt;path&gt; --to &lt;profile|common&gt;</code>
-                <div class="desc">Move a file between profiles and the common list, keeping its content. Example: <code>dotstate move .zshrc --to common</code>.<span class="flag"><code>--to</code> destination: a profile name or <code>common</code> &nbsp; <code>--from</code> source layer, needed only when the file is in more than one &nbsp; <code>--dedupe-siblings</code> also remove identical copies in profiles that would inherit the destination &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
+                <div class="desc">Move a file between profiles and the common list, keeping its content. Example: <code>dotstate move .zshrc --to common</code>.<span class="flag"><code>--to</code> destination: a profile name or <code>common</code> &nbsp; <code>--from</code> source layer, needed only when the file is in more than one layer and the active profile does not use one of them &nbsp; <code>--dedupe-siblings</code> also remove identical copies in profiles that would inherit the destination &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
             </div>
             <div class="row">
                 <code>dotstate activate</code>
