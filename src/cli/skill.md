@@ -47,13 +47,15 @@ Choosing a repository mode, creating the storage repo, and creating profiles hap
 
 ## Commands
 
-### Inspect state (read-only, always safe)
+### Inspect state (safe, but not read-only)
+
+These commands may write DotState's own config file and package cache, and `packages list` / `packages check` run each package's existence check on this machine.
 
 ```bash
 dotstate profile current        # active profile name
 dotstate profile list           # all profiles, active one marked
 dotstate list                   # tracked files for the active profile, inherited and common
-dotstate list --verbose         # adds symlink and storage paths with their status
+dotstate list --verbose         # adds the status of the symlink and storage paths
 dotstate repository             # storage repo location
 dotstate config                 # config file location
 dotstate logs                   # log file location
@@ -78,7 +80,7 @@ dotstate move .zshrc --to macos --yes             # move between layers, content
 dotstate move .zshrc --to common --from work --yes
 ```
 
-`add` copies the file (or directory) into the storage repo. `remove` takes the path relative to the home directory and deletes the stored copy. `move` moves the stored copy and its manifest entry from one layer (a profile or `common`) to another in one step; the content never goes back through the home directory. `--profile` targets any profile in the manifest, active or not, and cannot be combined with `--common`. Without `--yes`, all three wait for a `[y/N]` answer on stdin.
+`add` copies the file (or directory) into the storage repo. `remove` takes the path relative to the home directory and deletes the stored copy. It keeps the `custom_files` entry in the config, so an unsynced custom file stays listed in the TUI; taking it out of the list is a separate action there. `move` moves the stored copy and its manifest entry from one layer (a profile or `common`) to another in one step; the content never goes back through the home directory. `--profile` targets any profile in the manifest, active or not, and cannot be combined with `--common`. Without `--yes`, all three wait for a `[y/N]` answer on stdin.
 
 After each of them the home path follows layer priority for the active profile:
 
@@ -133,7 +135,7 @@ dotstate packages install           # install everything missing for the active 
 dotstate packages install --verbose # show the package manager's output
 ```
 
-Every packages command takes `--profile <name>` to target a profile other than the active one, or `--common` to target the list shared by all profiles (the two flags are mutually exclusive). `packages add` prompts on stdin for every value you leave out, including optional ones such as `--package-name`, `--description`, and (for `custom`) `--existence-check`. Pass them all, using an empty string where there is nothing to say. `packages install` never prompts for a sudo password. If a manager needs sudo and passwordless sudo is not available, the install is reported as blocked. Tell the user to run it themselves.
+Every packages command except `help` takes `--profile <name>` or `--common` (the two flags are mutually exclusive): `--profile` targets a profile other than the active one, `--common` targets the list shared by all profiles. `list`, `add`, and `remove` accept any profile; `check` and `install` run only for the active profile and exit with an error for any other. `packages add` prompts on stdin for every value you leave out, including optional ones such as `--package-name`, `--description`, and (for `custom`) `--existence-check`. Pass them all, using an empty string where there is nothing to say. `packages install` never prompts for a sudo password. If a manager needs sudo and passwordless sudo is not available, the install is reported as blocked. Tell the user to run it themselves.
 
 ### Maintenance
 

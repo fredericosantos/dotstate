@@ -38,7 +38,7 @@ brew install serkanyersen/dotstate/dotstate
 
 ### Prerequisites
 
-- **Rust**: Latest stable version (1.70+)
+- **Rust**: Latest stable version (1.88+ — the pinned ratatui 0.30.2 requires it)
 - **Cargo**: Comes with Rust
 - **Git**: For cloning the repository
 
@@ -112,7 +112,7 @@ If you encounter build errors:
    rustc --version
    ```
 
-   Should be 1.70 or later.
+   Should be 1.88 or later.
 
 3. **Clean and rebuild**:
    ```bash

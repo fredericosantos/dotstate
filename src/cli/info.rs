@@ -47,8 +47,18 @@ pub fn cmd_config() -> Result<()> {
 
 /// Execute the repository command.
 pub fn cmd_repository() -> Result<()> {
-    let repo_path = crate::utils::get_repository_path().context("Failed to get repository path")?;
-    println!("{}", repo_path.display());
+    let config_path = crate::utils::get_config_path();
+    let config = crate::config::Config::load_or_create(&config_path)
+        .context("Failed to load configuration")?;
+
+    // skill.md relies on this command to signal "nothing is set up yet", so
+    // report the unconfigured state instead of printing the default path.
+    if !config.is_repo_configured() {
+        eprintln!("❌ Repository not configured. Please run 'dotstate' to set up repository.");
+        std::process::exit(1);
+    }
+
+    println!("{}", config.repo_path.display());
     Ok(())
 }
 

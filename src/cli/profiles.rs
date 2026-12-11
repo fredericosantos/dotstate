@@ -131,6 +131,12 @@ pub fn cmd_switch(name: String) -> Result<()> {
             "   Removed {} symlinks, created {} symlinks",
             result.removed_count, result.created_count
         );
+        if result.skipped_count > 0 {
+            println!(
+                "   {} symlinks were already in the right state",
+                result.skipped_count
+            );
+        }
         return Ok(());
     }
 
@@ -150,20 +156,21 @@ pub fn cmd_switch(name: String) -> Result<()> {
         SymlinkManager::new_with_backup(config.repo_path.clone(), config.backup_enabled)?;
     let operations = symlink_mgr.activate_resolved(&name, &resolved_files)?;
 
-    let success_count = operations
+    // Count only real changes: Success = a link was created; Skipped = the
+    // link was already correct, so nothing was created; anything else failed.
+    let created_count = operations
         .iter()
-        .filter(|op| {
-            matches!(
-                op.status,
-                OperationStatus::Success | OperationStatus::Skipped(_)
-            )
-        })
+        .filter(|op| matches!(op.status, OperationStatus::Success))
         .count();
-    let failed_count = operations.len() - success_count;
+    let skipped_count = operations
+        .iter()
+        .filter(|op| matches!(op.status, OperationStatus::Skipped(_)))
+        .count();
+    let failed_count = operations.len() - created_count - skipped_count;
 
     if failed_count > 0 {
         eprintln!(
-            "{} Activated {success_count} files, {failed_count} failed",
+            "{} Activated {created_count} files, {failed_count} failed",
             icons.warning()
         );
         for op in &operations {
@@ -181,7 +188,10 @@ pub fn cmd_switch(name: String) -> Result<()> {
         .context("Failed to save configuration")?;
 
     println!("{} Switched to profile '{name}'", icons.success());
-    println!("   Activated {success_count} symlinks");
+    println!("   Activated {created_count} symlinks");
+    if skipped_count > 0 {
+        println!("   {skipped_count} symlinks were already in place");
+    }
 
     Ok(())
 }
@@ -203,17 +213,10 @@ pub fn cmd_activate() -> Result<()> {
 
     let icons = Icons::from_config(&config);
 
-    // Check if already activated
-    if config.profile_activated {
-        println!(
-            "{} Profile '{}' is already activated.",
-            icons.info(),
-            config.active_profile
-        );
-        println!("   No action needed. Use 'dotstate deactivate' to restore original files.");
-        return Ok(());
-    }
-
+    // Do not trust the `profile_activated` flag alone: it can be stale (a
+    // machine cloned with the repo but without the links, or a crashed run).
+    // Activation is idempotent — links that are already correct come back as
+    // Skipped — so always verify the links on disk and recreate missing ones.
     // Get active profile info from manifest
     let active_profile_name = config.active_profile.clone();
     let manifest = crate::utils::ProfileManifest::load_or_backfill(&config.repo_path)
@@ -259,21 +262,21 @@ pub fn cmd_activate() -> Result<()> {
     let operations = symlink_mgr.activate_resolved(&active_profile_name, &resolved_files)?;
 
     // Report results
-    // Count Success and Skipped as successful (Skipped = symlink already correct)
-    let success_count = operations
+    // Count only real changes: Success = a symlink was created; Skipped = the
+    // symlink was already correct, so nothing was created; anything else failed.
+    let created_count = operations
         .iter()
-        .filter(|op| {
-            matches!(
-                op.status,
-                OperationStatus::Success | OperationStatus::Skipped(_)
-            )
-        })
+        .filter(|op| matches!(op.status, OperationStatus::Success))
         .count();
-    let failed_count = operations.len() - success_count;
+    let skipped_count = operations
+        .iter()
+        .filter(|op| matches!(op.status, OperationStatus::Skipped(_)))
+        .count();
+    let failed_count = operations.len() - created_count - skipped_count;
 
     if failed_count > 0 {
         eprintln!(
-            "{} Activated {success_count} files, {failed_count} failed",
+            "{} Activated {created_count} files, {failed_count} failed",
             icons.warning()
         );
         for op in &operations {
@@ -293,7 +296,10 @@ pub fn cmd_activate() -> Result<()> {
             "{} Successfully activated profile '{active_profile_name}'",
             icons.success()
         );
-        println!("   {success_count} symlinks created");
+        println!("   {created_count} symlinks created");
+        if skipped_count > 0 {
+            println!("   {skipped_count} symlinks were already in place");
+        }
     }
 
     Ok(())
@@ -327,44 +333,54 @@ pub fn cmd_deactivate() -> Result<()> {
     let operations = symlink_mgr.deactivate_profile_with_restore(&config.active_profile, true)?;
 
     // Report results
-    // Skipped = symlink already gone or not our symlink: nothing was put
-    // back for it, so it must not count as restored. Failed = the symlink
-    // was removed but the file could not be restored.
+    // Only real restorations count as restored: Success = the file was put
+    // back. Failed = the symlink was removed but nothing replaced it; that is
+    // data loss and must be reported, never presented as a restore.
     let restored_count = operations
         .iter()
         .filter(|op| matches!(op.status, OperationStatus::Success))
         .count();
-    let failed_count = operations
+    let skipped_count = operations
+        .iter()
+        .filter(|op| matches!(op.status, OperationStatus::Skipped(_)))
+        .count();
+    let failed_ops: Vec<_> = operations
         .iter()
         .filter(|op| matches!(op.status, OperationStatus::Failed(_)))
-        .count();
+        .collect();
+
+    // The symlinks are gone and tracking is cleared either way, so the
+    // profile is deactivated even when a restore failed.
+    if !operations.is_empty() {
+        config.profile_activated = false;
+        config
+            .save(&config_path)
+            .context("Failed to save configuration")?;
+    }
 
     if operations.is_empty() {
         println!(
             "{} No symlinks were tracked. Nothing to deactivate.",
             icons.info()
         );
-    } else if failed_count > 0 {
+    } else if !failed_ops.is_empty() {
         eprintln!(
-            "{} Deactivated {} files, {failed_count} failed",
+            "{} Deactivated dotstate, but {} file(s) could not be restored",
             icons.warning(),
-            operations.len() - failed_count
+            failed_ops.len()
         );
-        for op in &operations {
+        for op in failed_ops {
             if let OperationStatus::Failed(msg) = &op.status {
                 eprintln!("   {} {}: {}", icons.error(), op.target.display(), msg);
             }
         }
         std::process::exit(1);
     } else {
-        // Mark as deactivated in config
-        config.profile_activated = false;
-        config
-            .save(&config_path)
-            .context("Failed to save configuration")?;
-
         println!("{} Successfully deactivated dotstate", icons.success());
         println!("   {restored_count} files restored");
+        if skipped_count > 0 {
+            println!("   {skipped_count} symlinks were already gone or not managed by dotstate");
+        }
         println!(
             "{} Dotstate is now deactivated. Use 'dotstate activate' to reactivate.",
             icons.lightbulb()
