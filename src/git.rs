@@ -2597,9 +2597,10 @@ mod tests {
     fn test_clone_error_redacts_credentials() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("clone");
-        // Port 1 on loopback: connection refused without any DNS lookup.
+        // An invalid port fails while the URL is parsed, before any socket
+        // (a connection, even to loopback, makes an outbound firewall prompt).
         let result = GitManager::clone_with_options(
-            "https://ghp_secret@127.0.0.1:1/nope.git",
+            "https://ghp_secret@127.0.0.1:99999/nope.git",
             &path,
             None,
             false,

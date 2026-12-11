@@ -63,6 +63,9 @@ pub fn check_for_updates(_interval_hours: u64) -> Option<UpdateInfo> {
 /// * `Some(UpdateInfo)` if a newer version is available
 /// * `None` if already up to date or check failed
 pub fn check_for_updates_now() -> Option<UpdateInfo> {
+    if network_disabled() {
+        return None;
+    }
     let current_version = env!("CARGO_PKG_VERSION");
     let repo = format!("{REPO_OWNER}/{REPO_NAME}");
 
@@ -103,6 +106,9 @@ pub fn check_for_updates_now() -> Option<UpdateInfo> {
 /// * `Ok(None)` if already up to date
 /// * `Err(String)` if the check failed
 pub fn check_for_updates_with_result() -> Result<Option<UpdateInfo>, String> {
+    if network_disabled() {
+        return Ok(None);
+    }
     let current_version = env!("CARGO_PKG_VERSION");
     let repo = format!("{REPO_OWNER}/{REPO_NAME}");
 
@@ -153,6 +159,13 @@ pub fn check_for_updates_with_result() -> Result<Option<UpdateInfo>, String> {
 #[must_use]
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Tests run with `DOTSTATE_TEST_HOME` set (see `get_home_dir`). They must
+/// never reach GitHub: every rebuilt test binary is a new program to an
+/// outbound firewall, and the result would depend on the network.
+fn network_disabled() -> bool {
+    std::env::var_os("DOTSTATE_TEST_HOME").is_some()
 }
 
 #[cfg(test)]
