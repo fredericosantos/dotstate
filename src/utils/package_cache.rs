@@ -65,7 +65,10 @@ pub struct PackageCache {
 
 impl Default for PackageCache {
     fn default() -> Self {
-        // Try to load from default location, otherwise fall back to empty memory-only cache (which won't save correctly if path is bad, but satisfies trait)
+        // Try to load from the default location; on failure (e.g. a cache
+        // written by a newer DotState) fall back to a memory-only cache backed
+        // by a throwaway path. The fallback must NOT use the real config path:
+        // saving it would overwrite the file that just failed to load.
         match Self::new() {
             Ok(cache) => cache,
             Err(e) => {
@@ -73,11 +76,9 @@ impl Default for PackageCache {
                     "Failed to initialize package cache with default path: {}",
                     e
                 );
-                // Fallback to a dummy path that probably won't write successfully but allows the app to validly construct the struct.
-                // Or better: use a sensible default path even if we couldn't create it right now.
-                let config_dir = crate::utils::get_config_dir();
                 Self {
-                    cache_file: config_dir.join("package_status.json"),
+                    cache_file: std::env::temp_dir()
+                        .join(format!("dotstate-package-status-{}.json", std::process::id())),
                     data: PackageCacheData::default(),
                 }
             }
@@ -116,6 +117,18 @@ impl PackageCache {
         } else {
             PackageCacheData::default()
         };
+
+        // Refuse a cache written by a newer DotState: this build does not know
+        // the newer format's fields, and saving would silently drop them.
+        // Mirrors the profile manifest's ensure_supported_version.
+        if data.version > CURRENT_VERSION {
+            anyhow::bail!(
+                "Package cache {cache_file:?} has version {}, but this build of DotState only \
+                 supports up to version {CURRENT_VERSION}. It was written by a newer DotState; \
+                 saving would silently drop data. Upgrade DotState to continue.",
+                data.version
+            );
+        }
 
         // Migrate if needed
         if cache_file.exists() && data.version < CURRENT_VERSION {
@@ -266,6 +279,96 @@ mod tests {
 
     fn read_disk(cache: &PackageCache) -> PackageCacheData {
         serde_json::from_str(&std::fs::read_to_string(&cache.cache_file).unwrap()).unwrap()
+    }
+
+    /// Points `DOTSTATE_TEST_CONFIG_DIR` at a temp config dir and restores it
+    /// on drop. The caller must hold [`crate::services::test_env_lock`] while
+    /// it is alive.
+    struct ConfigDirGuard {
+        temp: tempfile::TempDir,
+        old: Option<String>,
+    }
+
+    impl ConfigDirGuard {
+        fn set() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let config = temp.path().join("config");
+            std::fs::create_dir_all(&config).unwrap();
+            let old = std::env::var("DOTSTATE_TEST_CONFIG_DIR").ok();
+            std::env::set_var("DOTSTATE_TEST_CONFIG_DIR", &config);
+            Self { temp, old }
+        }
+
+        fn cache_file(&self) -> std::path::PathBuf {
+            self.temp
+                .path()
+                .join("config")
+                .join("package_status.json")
+        }
+    }
+
+    impl Drop for ConfigDirGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var("DOTSTATE_TEST_CONFIG_DIR", v),
+                None => std::env::remove_var("DOTSTATE_TEST_CONFIG_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn new_refuses_a_cache_written_by_a_newer_version() {
+        let _lock = crate::services::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let guard = ConfigDirGuard::set();
+        let newer = CURRENT_VERSION + 1;
+        std::fs::write(
+            guard.cache_file(),
+            format!(r#"{{"version":{newer},"entries":{{}}}}"#),
+        )
+        .unwrap();
+
+        let result = PackageCache::new();
+        assert!(
+            result.is_err(),
+            "a newer-format cache must not load: this build does not know its fields"
+        );
+        assert!(result.unwrap_err().to_string().contains("newer"));
+
+        // The file is untouched.
+        let content = std::fs::read_to_string(guard.cache_file()).unwrap();
+        assert!(content.contains(&format!("\"version\":{newer}")));
+    }
+
+    #[test]
+    fn default_fallback_writes_elsewhere_and_leaves_a_newer_cache_alone() {
+        let _lock = crate::services::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let guard = ConfigDirGuard::set();
+        let newer = CURRENT_VERSION + 1;
+        std::fs::write(
+            guard.cache_file(),
+            format!(r#"{{"version":{newer},"entries":{{}}}}"#),
+        )
+        .unwrap();
+
+        let mut cache = PackageCache::default();
+        assert_ne!(
+            cache.cache_file,
+            guard.cache_file(),
+            "the fallback must not be backed by the real config file, or saving it \
+             would overwrite the newer cache"
+        );
+        cache
+            .update_status("main", "tool", true, None, None)
+            .unwrap();
+
+        // The newer-format file is untouched.
+        let content = std::fs::read_to_string(guard.cache_file()).unwrap();
+        assert!(content.contains(&format!("\"version\":{newer}")));
+        assert!(!content.contains("main::tool"));
     }
 
     #[test]
