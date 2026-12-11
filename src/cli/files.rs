@@ -193,15 +193,51 @@ fn layer_label(layer: &str) -> String {
     }
 }
 
-/// Describe what happened to the home path.
-fn home_note(relative_path: &str, change: &HomeChange) -> String {
+/// Describe what happened to the home path. `still_tracked` lists the layers
+/// whose manifest still tracks the path after the change: a layer outside the
+/// active chain keeps its tracking when the active chain loses the file, so
+/// "no longer managed" would be wrong.
+fn home_note(relative_path: &str, change: &HomeChange, still_tracked: &[String]) -> String {
     match change {
         HomeChange::Unchanged => format!("~/{relative_path} is unchanged"),
         HomeChange::Linked(layer) => format!("~/{relative_path} now links to {layer}"),
-        HomeChange::Restored => {
+        HomeChange::Restored if still_tracked.is_empty() => {
             format!("~/{relative_path} is no longer managed and was restored as a regular file")
         }
+        HomeChange::Restored => format!(
+            "~/{relative_path} left the active chain and was restored as a regular file; \
+             still tracked in {}",
+            still_tracked.join(", ")
+        ),
     }
+}
+
+/// The layers whose manifest still lists `relative_path`, common first.
+fn layers_tracking(manifest: &crate::utils::ProfileManifest, relative_path: &str) -> Vec<String> {
+    let mut layers: Vec<String> = manifest
+        .profiles
+        .iter()
+        .filter(|p| p.synced_files.iter().any(|f| f == relative_path))
+        .map(|p| p.name.clone())
+        .collect();
+    if manifest.is_common_file(relative_path) {
+        layers.insert(0, "common".to_string());
+    }
+    layers
+}
+
+/// After a change, the layers that still track a restored home path. Empty
+/// for every change but `Restored`; loads the saved manifest to find out.
+fn still_tracking_after(
+    config: &Config,
+    relative_path: &str,
+    change: &HomeChange,
+) -> Result<Vec<String>> {
+    if !matches!(change, HomeChange::Restored) {
+        return Ok(Vec::new());
+    }
+    let manifest = crate::utils::ProfileManifest::load_or_backfill(&config.repo_path)?;
+    Ok(layers_tracking(&manifest, relative_path))
 }
 
 /// Execute the add command.
@@ -311,10 +347,11 @@ pub fn cmd_remove(path: String, profile: Option<String>, common: bool, yes: bool
             // The `custom_files` listing entry stays: unsyncing a file is not
             // the same as removing it from the list (the TUI keeps it too,
             // and there the Delete key is the separate, guarded action).
+            let still_tracked = still_tracking_after(config, &path, &change)?;
             println!(
                 "✅ Removed {path} from {}; {}",
                 layer_label(&layer),
-                home_note(&path, &change)
+                home_note(&path, &change, &still_tracked)
             );
         }
         None => println!("ℹ️  {path} is not in {}", layer_label(&layer)),
@@ -375,11 +412,12 @@ pub fn cmd_move(
     }
 
     let change = SyncService::move_file(config, path, &from, to, &dedupe, config.backup_enabled)?;
+    let still_tracked = still_tracking_after(config, path, &change)?;
     println!(
         "✅ Moved {path} from {} to {}; {}",
         layer_label(&from),
         layer_label(to),
-        home_note(path, &change)
+        home_note(path, &change, &still_tracked)
     );
 
     for s in siblings.iter().filter(|s| !dedupe.contains(&s.profile)) {
@@ -392,4 +430,69 @@ pub fn cmd_move(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::ProfileManifest;
+
+    fn manifest() -> ProfileManifest {
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("macbook-pro".to_string(), None);
+        manifest.add_profile("linux".to_string(), None);
+        manifest
+            .update_synced_files("macbook-pro", vec![".zshrc".to_string()])
+            .unwrap();
+        manifest
+            .update_synced_files("linux", vec![".zshrc".to_string()])
+            .unwrap();
+        manifest.add_common_file(".shared");
+        manifest
+    }
+
+    #[test]
+    fn layers_tracking_lists_common_first_then_profiles() {
+        let manifest = manifest();
+        assert_eq!(
+            layers_tracking(&manifest, ".zshrc"),
+            vec!["macbook-pro".to_string(), "linux".to_string()]
+        );
+        assert_eq!(
+            layers_tracking(&manifest, ".shared"),
+            vec!["common".to_string()]
+        );
+        assert!(layers_tracking(&manifest, ".gone").is_empty());
+    }
+
+    #[test]
+    fn restored_note_names_the_layers_that_still_track_the_file() {
+        // Nothing else tracks it: the old wording stands.
+        assert_eq!(
+            home_note(".x", &HomeChange::Restored, &[]),
+            "~/.x is no longer managed and was restored as a regular file"
+        );
+
+        // A layer outside the active chain kept its tracking: say so.
+        let note = home_note(
+            ".x",
+            &HomeChange::Restored,
+            &["linux".to_string(), "common".to_string()],
+        );
+        assert!(
+            note.contains("left the active chain") && note.contains("linux, common"),
+            "{note}"
+        );
+        assert!(!note.contains("no longer managed"), "{note}");
+
+        // Other changes are unaffected.
+        assert_eq!(
+            home_note(".x", &HomeChange::Unchanged, &["linux".to_string()]),
+            "~/.x is unchanged"
+        );
+        assert_eq!(
+            home_note(".x", &HomeChange::Linked("macos".to_string()), &[]),
+            "~/.x now links to macos"
+        );
+    }
 }

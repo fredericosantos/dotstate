@@ -116,6 +116,30 @@ fn remove_keeps_the_custom_files_entry_like_the_tui() -> Result<()> {
 }
 
 #[test]
+fn remove_common_says_which_layers_still_track_the_file() -> Result<()> {
+    let env = env()?;
+    let file = ".shared-rc";
+    env.create_home_file(file, "shared")?;
+
+    // Tracked in common and in a sibling profile outside the active chain.
+    let (ok, out) = run(&env, &["add", file, "--profile", "macbook-air", "--yes"]);
+    assert!(ok, "{out}");
+    let (ok, out) = run(&env, &["add", file, "--common", "--yes"]);
+    assert!(ok, "{out}");
+
+    let (ok, out) = run(&env, &["remove", file, "--common", "--yes"]);
+    assert!(ok, "{out}");
+
+    // The active chain lost the file, but macbook-air still tracks it:
+    // "no longer managed" would be a lie.
+    assert!(out.contains("still tracked in macbook-air"), "{out}");
+    assert!(!out.contains("no longer managed"), "{out}");
+    let manifest = env.load_manifest()?;
+    assert_eq!(manifest.layer_files("macbook-air")?, &[file.to_string()]);
+    Ok(())
+}
+
+#[test]
 fn profile_and_common_conflict() -> Result<()> {
     let env = env()?;
     for cmd in ["add", "remove"] {
