@@ -40,6 +40,49 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
     report.results.iter().find(|r| r.check_name == check_name)
 }
 
+/// Finding 19: the dangling-symlink result must carry the check's real
+/// duration, not ~0 from a fresh Instant::now() created at add_result
+/// time. With enough entries the scan measurably exceeds 1ms, while the
+/// buggy version always reports 0.
+#[test]
+fn doctor_dangling_result_reports_real_duration() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_env_override()
+        .build()?;
+
+    // 2000 tracked symlinks whose storage files are gone: all dangling.
+    let home = env.home_dir.clone();
+    let mut tracking = env.load_tracking()?;
+    for i in 0..2000 {
+        let name = format!(".dangling_{i}");
+        let target = home.join(&name);
+        let source = env.repo_file_path(&format!("work/.missing_{i}"));
+        std::os::unix::fs::symlink(&source, &target)?;
+        tracking.symlinks.push(dotstate::utils::symlink_manager::TrackedSymlink {
+            target,
+            source,
+            created_at: chrono::Utc::now(),
+            backup: None,
+        });
+    }
+    env.save_tracking(&tracking)?;
+
+    let config = doctor_config(&env, "work", false);
+    let report = run_doctor(config, false)?;
+
+    let dangling = result_for(&report, "dangling").expect("dangling check missing");
+    assert_eq!(dangling.status, ValidationStatus::Error);
+    assert!(
+        dangling.duration_ms >= 1,
+        "duration must reflect the scan, got {} ms",
+        dangling.duration_ms
+    );
+
+    Ok(())
+}
+
 /// Finding 17: a missing manifest must be reported with a backfill fix,
 /// not passed as "0 profiles" while every other consumer backfills from
 /// the repo folders.

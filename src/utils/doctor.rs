@@ -1478,7 +1478,7 @@ impl Doctor {
                 Some(vec![
                     "Restore the files into storage (see ~/.dotstate-backups) or remove them from tracking".to_string(),
                 ]),
-                Instant::now(),
+                start,
             );
         }
 
