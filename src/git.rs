@@ -2192,25 +2192,6 @@ pub fn validate_local_repo(path: &Path) -> LocalRepoValidation {
     }
 }
 
-/// Expand ~ to home directory in a path string
-#[must_use]
-pub fn expand_path(path_str: &str) -> std::path::PathBuf {
-    if let Some(stripped) = path_str.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(stripped);
-        }
-    } else if let Some(stripped) = path_str.strip_prefix('~') {
-        // Handle case of just "~" or "~something" (without slash)
-        if let Some(home) = dirs::home_dir() {
-            if stripped.is_empty() {
-                return home;
-            }
-            return home.join(stripped);
-        }
-    }
-    std::path::PathBuf::from(path_str)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2454,19 +2435,6 @@ mod tests {
         assert!(result.is_valid);
         assert!(result.error_message.is_none());
         assert!(result.warning_message.is_some());
-    }
-
-    #[test]
-    fn test_expand_path() {
-        let home = dirs::home_dir().unwrap();
-
-        // Test ~ expansion
-        let expanded = expand_path("~/test");
-        assert_eq!(expanded, home.join("test"));
-
-        // Test without ~
-        let no_expand = expand_path("/absolute/path");
-        assert_eq!(no_expand, std::path::PathBuf::from("/absolute/path"));
     }
 
     /// Run a git command in `dir`; fail the test if it errors.
