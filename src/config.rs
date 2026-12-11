@@ -143,11 +143,12 @@ fn default_backup_enabled() -> bool {
     true
 }
 
-/// Symlinks only exist after an explicit activation, so a config that says
-/// nothing about activation is not activated. Keep this in sync with the
-/// `Default` impl below.
+/// A config that says nothing about activation comes from a version before
+/// deactivation existed, when the symlinks were always live, and the TUI
+/// setup path never sets the flag even though adding files creates links.
+/// Treat it as activated. Keep this in sync with the `Default` impl below.
 fn default_profile_activated() -> bool {
-    false
+    true
 }
 
 impl Default for Config {
@@ -689,18 +690,19 @@ future_field = "keep me"
 
     #[test]
     fn test_profile_activated_defaults_all_agree() {
-        // Symlinks only exist after activation, so every default for this field
-        // must be `false`: the serde default, `Default`, and what a brand-new
-        // config file persists.
+        // A config that says nothing about activation comes from a version
+        // before deactivation existed, when the symlinks were always live, so
+        // every default for this field must be `true`: the serde default,
+        // `Default`, and what a brand-new config file persists.
         assert!(
-            !Config::default().profile_activated,
-            "Default impl must not claim activation"
+            Config::default().profile_activated,
+            "Default impl must claim activation"
         );
 
         let temp_dir = TempDir::new().unwrap();
         let repo_path = temp_dir.path().join("repo");
 
-        // A config file that omits the field loads unactivated...
+        // A config file that omits the field loads activated...
         let config_path = temp_dir.path().join("config.toml");
         let partial = format!(
             r#"
@@ -711,10 +713,7 @@ repo_path = "{}"
         );
         std::fs::write(&config_path, &partial).unwrap();
         let loaded = Config::load_or_create(&config_path).unwrap();
-        assert!(
-            !loaded.profile_activated,
-            "missing field must load as false"
-        );
+        assert!(loaded.profile_activated, "missing field must load as true");
 
         // ...and so does the value persisted for a fresh config.
         let fresh_path = temp_dir.path().join("fresh.toml");
@@ -725,8 +724,8 @@ repo_path = "{}"
         fresh.save(&fresh_path).unwrap();
         let reloaded = Config::load_or_create(&fresh_path).unwrap();
         assert!(
-            !reloaded.profile_activated,
-            "a fresh config file must not claim activation"
+            reloaded.profile_activated,
+            "a fresh config file must claim activation"
         );
     }
 }
