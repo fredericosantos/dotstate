@@ -2103,10 +2103,21 @@ pub struct LocalRepoValidation {
 /// 3. Has a remote named "origin" configured
 #[must_use]
 pub fn validate_local_repo(path: &Path) -> LocalRepoValidation {
-    // Expand ~ to home directory
+    // Expand ~ to home directory, matching utils::expand_path: strip `~/`
+    // (or a bare `~`) before joining, so the remainder is always relative.
+    // Joining an absolute remainder would replace the home base and
+    // validate `/x` instead of `~/x`.
     let expanded_path = if path.starts_with("~") {
         if let Some(home) = dirs::home_dir() {
-            home.join(path.strip_prefix("~").unwrap_or(path))
+            let rest = path
+                .strip_prefix("~/")
+                .or_else(|_| path.strip_prefix("~"))
+                .unwrap_or(path);
+            if rest.as_os_str().is_empty() {
+                home
+            } else {
+                home.join(rest)
+            }
         } else {
             path.to_path_buf()
         }
@@ -2317,6 +2328,31 @@ mod tests {
         // Should ignore manifest and only mention test.txt
         assert!(msg.contains("Add") || msg.contains("Update"));
         assert!(!msg.contains("profile configuration"));
+    }
+
+    /// `~/x` must validate `<home>/x`, never `/x`: joining an absolute
+    /// remainder would replace the home base. The error message is the only
+    /// observable expansion point, so it pins the expansion.
+    #[test]
+    fn test_validate_local_repo_expands_tilde() {
+        let home = dirs::home_dir().expect("home dir");
+        let missing_name = "dotstate-tilde-test-nonexistent-xyz";
+        let missing = home.join(missing_name);
+        // Never mutate home: the probe path must not exist.
+        assert!(!missing.exists());
+
+        let tilde_path = Path::new("~/").join(missing_name);
+        let result = validate_local_repo(&tilde_path);
+        assert!(!result.is_valid);
+        let err = result.error_message.expect("must report the missing path");
+        assert!(
+            err.contains(&missing.display().to_string()),
+            "the error must show the home-expanded path: {err}"
+        );
+        assert!(
+            !err.contains(&format!(": /{missing_name}")),
+            "the error must not collapse ~/... to /...: {err}"
+        );
     }
 
     #[test]
