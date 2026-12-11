@@ -69,6 +69,113 @@ fn create_symlink_refuses_to_replace_a_file_when_the_backup_fails() -> Result<()
     Ok(())
 }
 
+#[test]
+fn create_symlink_refuses_to_replace_a_directory_when_the_backup_fails() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("p")
+        .with_env_override()
+        .build()?;
+
+    // The repo holds a folder to link; home holds a real folder at the same
+    // path that the link would have to replace. An unreadable file inside
+    // the home folder makes the backup's copy_dir_all fail.
+    let repo_dir = env.repo_path.join("p").join(".config");
+    fs::create_dir_all(&repo_dir)?;
+    fs::write(repo_dir.join("app.toml"), "repo config")?;
+
+    let home_dir = env.home_path(".config");
+    fs::create_dir_all(&home_dir)?;
+    fs::write(home_dir.join("keep.toml"), "user config")?;
+    let secret = home_dir.join("secret.toml");
+    fs::write(&secret, "user secret")?;
+
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000))?;
+        if fs::File::open(&secret).is_ok() {
+            // Reading a 0o000 file succeeded (running as root?): the
+            // failure cannot be injected this way.
+            eprintln!("skipping: chmod 0o000 did not block reads");
+            return Ok(());
+        }
+    }
+
+    let mut manager = SymlinkManager::new_with_backup(env.repo_path.clone(), true)?;
+    let ops = manager.activate_resolved("p", &resolved(".config", "p"))?;
+
+    assert_eq!(ops.len(), 1);
+    assert!(
+        matches!(&ops[0].status, OperationStatus::Failed(msg) if msg.contains("backup")),
+        "expected the operation to fail on the backup error, got {:?}",
+        ops[0].status
+    );
+
+    // The directory must still be there: not deleted, not replaced by a
+    // link, and its readable sibling untouched.
+    #[cfg(unix)]
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644))?;
+    let meta = fs::symlink_metadata(&home_dir)?;
+    assert!(
+        meta.is_dir() && !meta.is_symlink(),
+        "the home directory was replaced even though the backup failed"
+    );
+    assert_eq!(
+        fs::read_to_string(home_dir.join("keep.toml"))?,
+        "user config"
+    );
+    assert_eq!(fs::read_to_string(&secret)?, "user secret");
+    Ok(())
+}
+
+#[test]
+fn create_symlink_refuses_to_displace_a_link_when_the_backup_of_its_file_fails() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("p")
+        .with_synced_file("p", ".zshrc", "repo content")
+        .with_env_override()
+        .build()?;
+
+    // A hand-made link to a real file the user keeps elsewhere: the symlink
+    // branch of create_symlink backs up the file behind the link before
+    // removing it.
+    let original = env.home_path("keep/zshrc-original");
+    fs::create_dir_all(original.parent().unwrap())?;
+    fs::write(&original, "user original")?;
+    let target = env.home_path(".zshrc");
+    std::os::unix::fs::symlink(&original, &target)?;
+
+    // Make the backup impossible: the file behind the link is unreadable.
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o000))?;
+        if fs::File::open(&original).is_ok() {
+            eprintln!("skipping: chmod 0o000 did not block reads");
+            return Ok(());
+        }
+    }
+
+    let mut manager = SymlinkManager::new_with_backup(env.repo_path.clone(), true)?;
+    let ops = manager.activate_resolved("p", &resolved(".zshrc", "p"))?;
+
+    assert_eq!(ops.len(), 1);
+    assert!(
+        matches!(&ops[0].status, OperationStatus::Failed(msg) if msg.contains("backup")),
+        "expected the operation to fail on the backup error, got {:?}",
+        ops[0].status
+    );
+
+    // The old link must still be there, still pointing at the file.
+    #[cfg(unix)]
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o644))?;
+    assert!(
+        target.symlink_metadata().unwrap().is_symlink(),
+        "the symlink was removed even though the backup failed"
+    );
+    assert_eq!(fs::read_link(&target)?, original);
+    assert_eq!(fs::read_to_string(&original)?, "user original");
+    Ok(())
+}
+
 // ============================================================================
 // Finding 2: renaming the active profile must not destroy the backed-up original
 // ============================================================================
