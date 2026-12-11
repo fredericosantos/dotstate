@@ -325,7 +325,6 @@ impl ProfileService {
     /// * `repo_path` - Path to the repository.
     /// * `old_name` - Current name of the profile.
     /// * `new_name` - New name for the profile.
-    /// * `is_active` - Whether this is the active profile.
     /// * `backup_enabled` - Whether to enable backups during rename.
     ///
     /// # Returns
@@ -335,7 +334,6 @@ impl ProfileService {
         repo_path: &Path,
         old_name: &str,
         new_name: &str,
-        is_active: bool,
         backup_enabled: bool,
     ) -> Result<String> {
         // Validate new name
@@ -373,23 +371,24 @@ impl ProfileService {
         manifest.rename_profile(old_name, &sanitized_name)?;
         Self::save_manifest(repo_path, &manifest)?;
 
-        // Update symlinks if profile is active
-        if is_active {
-            let mut symlink_mgr =
-                SymlinkManager::new_with_backup(repo_path.to_path_buf(), backup_enabled)?;
+        // Update symlinks whenever tracking holds links from this profile's
+        // folder: an inactive profile can still own live links (the active
+        // profile may inherit files from it). The manager update is a no-op
+        // when there are no such entries.
+        let mut symlink_mgr =
+            SymlinkManager::new_with_backup(repo_path.to_path_buf(), backup_enabled)?;
 
-            match symlink_mgr.rename_profile(old_name, &sanitized_name) {
-                Ok(ops) => {
-                    let success_count = ops
-                        .iter()
-                        .filter(|op| op.status == OperationStatus::Success)
-                        .count();
-                    info!("Updated {} symlinks for renamed profile", success_count);
-                }
-                Err(e) => {
-                    error!("Failed to update symlinks after rename: {}", e);
-                    // Don't fail the rename, but log the error
-                }
+        match symlink_mgr.rename_profile(old_name, &sanitized_name) {
+            Ok(ops) => {
+                let success_count = ops
+                    .iter()
+                    .filter(|op| op.status == OperationStatus::Success)
+                    .count();
+                info!("Updated {} symlinks for renamed profile", success_count);
+            }
+            Err(e) => {
+                error!("Failed to update symlinks after rename: {}", e);
+                // Don't fail the rename, but log the error
             }
         }
 

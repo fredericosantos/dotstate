@@ -154,3 +154,47 @@ fn renaming_a_profile_drops_tracking_when_the_new_link_cannot_be_created() -> Re
     );
     Ok(())
 }
+
+// ============================================================================
+// Finding 3: renaming an inactive profile must update links it owns
+// ============================================================================
+
+#[test]
+fn renaming_an_inactive_parent_updates_links_inherited_by_the_active_child() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("macos")
+        .with_profile("macbook-pro")
+        .with_synced_file("macos", ".vimrc", "parent vimrc")
+        .with_env_override()
+        .build()?;
+
+    // The child inherits from the parent.
+    let mut manifest = env.load_manifest()?;
+    manifest
+        .profiles
+        .iter_mut()
+        .find(|p| p.name == "macbook-pro")
+        .unwrap()
+        .inherits = Some("macos".to_string());
+    manifest.save(&env.repo_path)?;
+
+    // Activating the child links the inherited file from the parent's folder.
+    dotstate::services::ProfileService::activate_profile(&env.repo_path, "macbook-pro", false)?;
+    env.assert_symlink_points_to(".vimrc", &env.profile_file_path("macos", ".vimrc"));
+
+    // Rename the parent while the child is active.
+    let new_name =
+        dotstate::services::ProfileService::rename_profile(&env.repo_path, "macos", "macos2", false)?;
+    assert_eq!(new_name, "macos2");
+
+    // The inherited link must point into the renamed folder, not dangle.
+    env.assert_symlink_points_to(".vimrc", &env.profile_file_path("macos2", ".vimrc"));
+    let tracking = env.load_tracking()?;
+    let entry = tracking
+        .symlinks
+        .iter()
+        .find(|s| s.target == env.home_path(".vimrc"))
+        .expect("link still tracked");
+    assert_eq!(entry.source, env.profile_file_path("macos2", ".vimrc"));
+    Ok(())
+}
