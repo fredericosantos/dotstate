@@ -157,6 +157,20 @@ impl ProfileService {
                 "Profile folder '{}' already exists but is not in manifest. Will use existing folder.",
                 sanitized_name
             );
+            // Copying into a pre-existing untracked folder would overwrite
+            // files the user put there (fs::copy replaces without warning).
+            // Refuse before touching anything if any copy destination exists.
+            if let Some(source_profile) = &copy_source {
+                for file in &source_profile.synced_files {
+                    if profile_path.join(file).exists() {
+                        return Err(anyhow::anyhow!(
+                            "Cannot copy into profile '{sanitized_name}': the folder already \
+                             exists and '{file}' is already there. Remove or rename the \
+                             existing file first."
+                        ));
+                    }
+                }
+            }
         } else if folder_exists && profile_in_manifest {
             return Err(anyhow::anyhow!(
                 "Profile '{sanitized_name}' already exists in manifest"
@@ -832,6 +846,58 @@ mod tests {
         let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
         let child = manifest.profiles.iter().find(|p| p.name == "child").unwrap();
         assert_eq!(child.inherits.as_deref(), Some("parent"));
+    }
+
+    #[test]
+    fn test_create_profile_copy_from_never_overwrites_existing_files() {
+        let dir = repo_with_source_profile();
+        let repo = dir.path();
+
+        // The destination folder pre-exists, untracked, holding user data at
+        // the exact path the copy would write.
+        std::fs::create_dir_all(repo.join("dst").join(".config")).unwrap();
+        std::fs::write(
+            repo.join("dst").join(".config").join("file"),
+            "user data",
+        )
+        .unwrap();
+
+        let result =
+            ProfileService::create_profile(repo, "dst", None, None, Some("src".to_string()));
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("dst"));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("dst").join(".config").join("file")).unwrap(),
+            "user data",
+            "the existing file must survive a rejected copy"
+        );
+        let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        assert!(!manifest.has_profile("dst"));
+    }
+
+    #[test]
+    fn test_create_profile_copy_from_preexisting_folder_without_clash_copies() {
+        let dir = repo_with_source_profile();
+        let repo = dir.path();
+
+        // Pre-existing untracked folder with an unrelated file: the copy
+        // destination does not clash, so the create proceeds.
+        std::fs::create_dir_all(repo.join("dst")).unwrap();
+        std::fs::write(repo.join("dst").join("other.txt"), "keep me").unwrap();
+
+        ProfileService::create_profile(repo, "dst", None, None, Some("src".to_string())).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(repo.join("dst").join(".config").join("file")).unwrap(),
+            "content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("dst").join("other.txt")).unwrap(),
+            "keep me"
+        );
     }
 
     /// Points `DOTSTATE_TEST_HOME` / `DOTSTATE_TEST_CONFIG_DIR` at a temp tree
