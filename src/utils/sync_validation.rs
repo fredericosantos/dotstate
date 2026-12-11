@@ -495,8 +495,10 @@ fn validate_single_symlink(
 
     // Check 3: Does the symlink point outside the root directory?
     if !canonical_target.starts_with(root_dir) {
-        // The symlink points outside - check if it's a directory
-        // If it's a directory, this could cause scope expansion
+        // copy_dir_all preserves symlinks verbatim - it never dereferences
+        // them - so an external target leaves the synced set: a relative
+        // file target would resolve against the repo directory after the
+        // copy and dangle. Flag files like directories.
         if canonical_target.is_dir() {
             // Check 4: Is it a large directory?
             match calculate_directory_size(&canonical_target) {
@@ -523,8 +525,12 @@ fn validate_single_symlink(
                     });
                 }
             }
+        } else {
+            issues.push(SymlinkIssue::External {
+                symlink_path: symlink_path.to_path_buf(),
+                target_path: canonical_target,
+            });
         }
-        // External symlinks to files are generally OK (dereferenced during copy)
     }
 
     Ok(())
@@ -1400,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_directory_symlinks_external_file_ok() {
+    fn test_validate_directory_symlinks_external_file_flagged() {
         let temp_dir = TempDir::new().unwrap();
         let test_dir = temp_dir.path().join("test");
         std::fs::create_dir_all(&test_dir).unwrap();
@@ -1415,8 +1421,15 @@ mod tests {
         std::os::unix::fs::symlink(&external_file, &symlink).unwrap();
 
         let result = validate_directory_symlinks(&test_dir).unwrap();
-        // External symlinks to files are OK (they get dereferenced during copy)
-        assert!(result.is_safe);
+        // copy_dir_all preserves symlinks verbatim; it does NOT dereference
+        // them. A relative external file link copied into the repo would
+        // resolve against the repo directory, so it must be flagged like an
+        // external directory symlink instead of passing.
+        assert!(!result.is_safe);
+        assert!(result
+            .issues
+            .iter()
+            .any(|i| matches!(i, SymlinkIssue::External { .. })));
     }
 
     #[test]
