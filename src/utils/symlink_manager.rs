@@ -1040,29 +1040,6 @@ impl SymlinkManager {
         self.remove_symlink_with_restore(tracked)
     }
 
-    /// Rollback to a previous profile state
-    ///
-    /// This is a simplified rollback that attempts to reactivate the specified profile.
-    /// In a real scenario, we'd need to restore the exact state from before the switch attempt.
-    ///
-    /// # Arguments
-    /// * `profile_name` - Name of the profile to rollback to
-    /// * `files` - List of files that should be synced for this profile
-    ///
-    /// # Returns
-    /// * `Ok(())` if rollback was successful
-    /// * `Err` if rollback failed
-    ///
-    /// # Note
-    /// This function is currently not used because rollback requires the profile's file list,
-    /// which is not available at the point where rollback would be needed.
-    #[allow(dead_code)]
-    fn rollback_to_profile(&mut self, profile_name: &str, files: &[String]) -> Result<()> {
-        warn!("Rollback functionality is simplified - manual intervention may be needed");
-        self.activate_profile(profile_name, files)?;
-        Ok(())
-    }
-
     /// Save tracking data to disk.
     /// Uses atomic write (temp file + rename) to prevent corruption on crash.
     pub fn save_tracking(&self) -> Result<()> {
@@ -1087,8 +1064,6 @@ impl SymlinkManager {
     }
 
     /// Get the currently active profile name
-    /// Get the currently active profile name
-    #[allow(dead_code)] // Kept for potential future use in CLI or programmatic access
     #[must_use]
     pub fn get_active_profile(&self) -> Option<&str> {
         if self.tracking.active_profile.is_empty() {

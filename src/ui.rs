@@ -200,7 +200,8 @@ pub struct ProfileSelectionState {
 #[derive(Debug)]
 pub struct PackageManagerState {
     pub list_state: ListState,
-    pub packages: Vec<crate::utils::profile_manifest::Package>, // From active profile
+    pub packages: Vec<crate::utils::profile_manifest::Package>, // Display list: the active profile's own packages followed by the packages inherited from its ancestors
+    pub own_packages: Vec<crate::utils::profile_manifest::Package>, // The active profile's own packages only; the editable subset of `packages`
     pub common_packages: Vec<crate::utils::profile_manifest::Package>, // Shared across all profiles
     pub popup_type: PackagePopupType,
     // Checking state
@@ -306,6 +307,7 @@ impl Default for PackageManagerState {
         Self {
             list_state: ListState::default(),
             packages: Vec::new(),
+            own_packages: Vec::new(),
             common_packages: Vec::new(),
             popup_type: PackagePopupType::None,
             is_checking: false,
