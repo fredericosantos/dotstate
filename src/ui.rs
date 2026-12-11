@@ -54,6 +54,11 @@ pub struct GitHubSetupData {
     pub is_private: bool, // Repository visibility (true = private, false = public)
     pub delay_until: Option<std::time::Instant>, // For delays between steps
     pub is_new_repo: bool, // Whether we're creating a new repo (vs cloning existing)
+    /// Whether this setup run created the local repo directory itself.
+    /// Only a directory created by setup may be deleted when a step fails;
+    /// a directory that existed before, or a repo cloned over an existing
+    /// one, may hold the user's work.
+    pub created_local_dir: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +205,8 @@ pub struct ProfileSelectionState {
 #[derive(Debug)]
 pub struct PackageManagerState {
     pub list_state: ListState,
-    pub packages: Vec<crate::utils::profile_manifest::Package>, // From active profile
+    pub packages: Vec<crate::utils::profile_manifest::Package>, // Display list: the active profile's own packages followed by the packages inherited from its ancestors
+    pub own_packages: Vec<crate::utils::profile_manifest::Package>, // The active profile's own packages only; the editable subset of `packages`
     pub common_packages: Vec<crate::utils::profile_manifest::Package>, // Shared across all profiles
     pub popup_type: PackagePopupType,
     // Checking state
@@ -306,6 +312,7 @@ impl Default for PackageManagerState {
         Self {
             list_state: ListState::default(),
             packages: Vec::new(),
+            own_packages: Vec::new(),
             common_packages: Vec::new(),
             popup_type: PackagePopupType::None,
             is_checking: false,

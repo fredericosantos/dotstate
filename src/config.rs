@@ -69,9 +69,6 @@ pub struct Config {
     /// Repository name on GitHub (default: dotstate-storage)
     #[serde(default = "default_repo_name")]
     pub repo_name: String,
-    /// Default branch name (default: main)
-    #[serde(default = "default_branch_name")]
-    pub default_branch: String,
     /// Whether to create backups before syncing (default: true)
     #[serde(default = "default_backup_enabled")]
     pub backup_enabled: bool,
@@ -135,10 +132,6 @@ pub fn default_repo_name() -> String {
     "dotstate-storage".to_string()
 }
 
-fn default_branch_name() -> String {
-    "main".to_string()
-}
-
 fn default_backup_enabled() -> bool {
     true
 }
@@ -166,7 +159,6 @@ impl Default for Config {
                 .join("dotstate")
                 .join("storage"),
             repo_name: default_repo_name(),
-            default_branch: "main".to_string(),
             custom_files: Vec::new(),
             updates: UpdateConfig::default(),
             theme: default_theme(),
@@ -221,9 +213,6 @@ impl Config {
             // Set defaults for missing fields (for backward compatibility)
             if config.repo_name.is_empty() {
                 config.repo_name = default_repo_name();
-            }
-            if config.default_branch.is_empty() {
-                config.default_branch = default_branch_name();
             }
             // backup_enabled defaults to true if not present
             // (handled by serde default)

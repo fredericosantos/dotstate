@@ -262,7 +262,7 @@ fn cmd_list(profile: Option<String>, verbose: bool, common: bool) -> Result<()> 
             return Ok(());
         }
         println!("Common packages (shared across all profiles):\n");
-        print_package_list(&packages, verbose, true, "common");
+        print_package_list(&packages, verbose, true, "common", &[]);
         return Ok(());
     }
 
@@ -283,16 +283,48 @@ fn cmd_list(profile: Option<String>, verbose: bool, common: bool) -> Result<()> 
     }
 
     println!("Packages for profile '{profile_name}':\n");
-    print_package_list(&packages, verbose, is_active, &profile_name);
+    // The resolved list includes common packages; they cache under "common" so
+    // the TUI (and later `--common` runs) find their status where it belongs.
+    print_package_list(
+        &packages,
+        verbose,
+        is_active,
+        &profile_name,
+        &ctx.manifest.common.packages,
+    );
 
     Ok(())
+}
+
+/// Cache scope for one resolved package: common packages (matched by name, the
+/// cache key is name-only) cache under "common" — where the TUI and the
+/// `--common` paths read common statuses — everything else under the listing
+/// profile's own scope.
+fn package_cache_scope<'a>(
+    package: &Package,
+    common_packages: &[Package],
+    profile_scope: &'a str,
+) -> &'a str {
+    if common_packages.iter().any(|p| p.name == package.name) {
+        "common"
+    } else {
+        profile_scope
+    }
 }
 
 /// Shared logic for listing packages with optional status checking.
 ///
 /// When `check_status` is true, each package's installation status is checked,
-/// cached under `cache_scope`, and displayed. Otherwise only name/manager are shown.
-fn print_package_list(packages: &[Package], verbose: bool, check_status: bool, cache_scope: &str) {
+/// cached under its [`package_cache_scope`] scope, and displayed. Otherwise only
+/// name/manager are shown. `common_packages` is the manifest's common list, used
+/// to tell common entries in a resolved list apart from profile ones.
+fn print_package_list(
+    packages: &[Package],
+    verbose: bool,
+    check_status: bool,
+    cache_scope: &str,
+    common_packages: &[Package],
+) {
     use crate::utils::package_cache::PackageCache;
 
     let mut cache = PackageCache::new().unwrap_or_default();
@@ -318,9 +350,13 @@ fn print_package_list(packages: &[Package], verbose: bool, check_status: bool, c
             };
 
             if let Some(is_installed) = installed {
-                if let Err(e) =
-                    cache.update_status(cache_scope, &package.name, is_installed, None, None)
-                {
+                if let Err(e) = cache.update_status(
+                    package_cache_scope(package, common_packages, cache_scope),
+                    &package.name,
+                    is_installed,
+                    None,
+                    None,
+                ) {
                     warn!(
                         "Failed to update package cache for '{}': {}",
                         package.name, e
@@ -781,7 +817,7 @@ fn cmd_check(profile: Option<String>, common: bool) -> Result<()> {
             return Ok(());
         }
         println!("Checking common packages (shared across all profiles)...\n");
-        check_and_print_packages(&packages, "common");
+        check_and_print_packages(&packages, "common", &[]);
         return Ok(());
     }
 
@@ -808,13 +844,16 @@ fn cmd_check(profile: Option<String>, common: bool) -> Result<()> {
     }
 
     println!("Checking packages for profile '{profile_name}'...\n");
-    check_and_print_packages(&packages, &profile_name);
+    check_and_print_packages(&packages, &profile_name, &ctx.manifest.common.packages);
 
     Ok(())
 }
 
 /// Shared logic for checking package installation status and printing results.
-fn check_and_print_packages(packages: &[Package], cache_scope: &str) {
+///
+/// Each package's status caches under its [`package_cache_scope`] scope; see
+/// [`print_package_list`] for the `common_packages` argument.
+fn check_and_print_packages(packages: &[Package], cache_scope: &str, common_packages: &[Package]) {
     use crate::utils::package_cache::PackageCache;
 
     let mut cache = PackageCache::new().unwrap_or_default();
@@ -847,9 +886,13 @@ fn check_and_print_packages(packages: &[Package], cache_scope: &str) {
         };
 
         if let Some(installed_status) = is_installed {
-            if let Err(e) =
-                cache.update_status(cache_scope, &package.name, installed_status, None, None)
-            {
+            if let Err(e) = cache.update_status(
+                package_cache_scope(package, common_packages, cache_scope),
+                &package.name,
+                installed_status,
+                None,
+                None,
+            ) {
                 warn!(
                     "Failed to update package cache for '{}': {}",
                     package.name, e
@@ -991,4 +1034,44 @@ fn install_missing_packages(packages: &[Package], verbose: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::package_cache_scope;
+    use crate::utils::profile_manifest::{Package, PackageManager};
+
+    fn pkg(name: &str) -> Package {
+        Package {
+            name: name.to_string(),
+            description: None,
+            manager: PackageManager::Custom,
+            package_name: None,
+            binary_name: name.to_string(),
+            install_command: None,
+            existence_check: None,
+            manager_check: None,
+        }
+    }
+
+    #[test]
+    fn resolved_packages_cache_under_common_only_for_common_names() {
+        let common = vec![pkg("commontool")];
+        // A common package in a profile's resolved list caches under "common",
+        // matching where the TUI and the --common paths read common statuses;
+        // everything else stays under the listing profile.
+        assert_eq!(
+            package_cache_scope(&pkg("commontool"), &common, "child"),
+            "common"
+        );
+        assert_eq!(
+            package_cache_scope(&pkg("parenttool"), &common, "child"),
+            "child"
+        );
+        // The --common paths pass an empty list; their scope is already "common".
+        assert_eq!(
+            package_cache_scope(&pkg("commontool"), &[], "common"),
+            "common"
+        );
+    }
 }

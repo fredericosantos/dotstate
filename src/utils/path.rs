@@ -179,3 +179,40 @@ pub fn get_repository_path() -> anyhow::Result<PathBuf> {
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
     Ok(config.repo_path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The single `expand_path` implementation shared by every caller (file
+    /// browser, dotfile selection, storage setup). Relative paths resolve
+    /// against the home directory, never against the process CWD.
+    ///
+    /// Assertions are structural on purpose: another test may override
+    /// `DOTSTATE_TEST_HOME` concurrently, so no comparison against one
+    /// specific home directory.
+    #[test]
+    fn test_expand_path() {
+        // Absolute paths pass through unchanged.
+        assert_eq!(
+            expand_path("/absolute/path"),
+            PathBuf::from("/absolute/path")
+        );
+
+        // `~/...` expands under the home directory.
+        let tilde_path = expand_path("~/test");
+        assert!(tilde_path.is_absolute(), "~ must expand: {tilde_path:?}");
+        assert!(tilde_path.ends_with("test"));
+
+        // A bare `~` is the home directory.
+        assert!(expand_path("~").is_absolute());
+
+        // Relative paths join onto home instead of staying relative.
+        let relative = expand_path("repos/dotfiles");
+        assert!(
+            relative.is_absolute(),
+            "relative paths must resolve against home: {relative:?}"
+        );
+        assert!(relative.ends_with("repos/dotfiles"));
+    }
+}

@@ -1,14 +1,15 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::style::{Attribute, Color, Stylize};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::utils::{ProfileManifest, SymlinkManager};
+use crate::utils::{ProfileManifest, ResolvedFile, SymlinkManager};
 
 // ============================================================================
 // Types and Structs
@@ -65,6 +66,8 @@ pub struct Doctor {
     options: DoctorOptions,
     results: Vec<ValidationResult>,
     start_time: Instant,
+    /// Number of fixes `apply_fixes` actually completed successfully.
+    fixes_applied: usize,
 }
 
 // ============================================================================
@@ -251,6 +254,12 @@ fn print_summary(summary: &DoctorSummary, fix_mode: bool) {
             "🔧".with(Color::Green),
             format!("{} issues auto-fixed", summary.fixed).with(Color::Green)
         );
+    } else if fix_mode && summary.fixable > 0 {
+        println!(
+            "  {} {}",
+            "⚠".with(Color::Yellow),
+            format!("{} issues could not be auto-fixed", summary.fixable).with(Color::Yellow)
+        );
     } else if summary.fixable > 0 {
         println!(
             "  {} {}",
@@ -299,6 +308,7 @@ impl Doctor {
             options,
             results: Vec::new(),
             start_time: Instant::now(),
+            fixes_applied: 0,
         }
     }
 
@@ -400,7 +410,9 @@ impl Doctor {
             .iter()
             .filter(|r| r.fixable && r.status != ValidationStatus::Pass)
             .count();
-        let fixed = if self.options.fix_mode { fixable } else { 0 };
+        // Only fixes that actually completed count as fixed; failed fixes
+        // stay in `fixable` and in the warning/error counts above.
+        let fixed = self.fixes_applied;
 
         DoctorSummary {
             total_checks: self.results.len(),
@@ -730,10 +742,55 @@ impl Doctor {
                             None,
                             start,
                         );
+                    } else {
+                        // Remotes exist but none is named origin: report
+                        // instead of vanishing silently.
+                        let mut names: Vec<String> = Vec::new();
+                        for line in remote_str.lines() {
+                            if let Some(name) = line.split_whitespace().next() {
+                                if !names.iter().any(|n| n == name) {
+                                    names.push(name.to_string());
+                                }
+                            }
+                        }
+                        self.add_result(
+                            "Repository",
+                            "git_remote",
+                            &format!(
+                                "No 'origin' remote configured (remotes: {})",
+                                names.join(", ")
+                            ),
+                            ValidationStatus::Warning,
+                            None,
+                            Some(vec!["Git sync expects a remote named 'origin'".to_string()]),
+                            start,
+                        );
                     }
                 }
             }
-            _ => {}
+            Ok(output) => {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                self.add_result(
+                    "Repository",
+                    "git_remote",
+                    &format!("Could not check the git remote: {err}"),
+                    ValidationStatus::Warning,
+                    None,
+                    None,
+                    start,
+                );
+            }
+            Err(e) => {
+                self.add_result(
+                    "Repository",
+                    "git_remote",
+                    &format!("Could not run git: {e}"),
+                    ValidationStatus::Warning,
+                    None,
+                    None,
+                    start,
+                );
+            }
         }
 
         Ok(())
@@ -775,43 +832,70 @@ impl Doctor {
             .current_dir(&self.config.repo_path)
             .output();
 
-        if let Ok(output) = output {
-            let status_str = String::from_utf8_lossy(&output.stdout);
-            let changes: Vec<&str> = status_str.lines().collect();
+        // A failing git command yields empty stdout; trusting that would
+        // report a corrupt repo as a clean working tree.
+        let Ok(output) = output else {
+            self.add_result(
+                "Repository",
+                "git_status",
+                "Could not run git status",
+                ValidationStatus::Warning,
+                None,
+                None,
+                start,
+            );
+            return Ok(());
+        };
 
-            if changes.is_empty() {
-                self.add_result(
-                    "Repository",
-                    "git_status",
-                    "Working tree clean",
-                    ValidationStatus::Pass,
-                    None,
-                    None,
-                    start,
-                );
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            self.add_result(
+                "Repository",
+                "git_status",
+                &format!("git status failed: {err}"),
+                ValidationStatus::Warning,
+                None,
+                None,
+                start,
+            );
+            return Ok(());
+        }
+
+        let status_str = String::from_utf8_lossy(&output.stdout);
+        let changes: Vec<&str> = status_str.lines().collect();
+
+        if changes.is_empty() {
+            self.add_result(
+                "Repository",
+                "git_status",
+                "Working tree clean",
+                ValidationStatus::Pass,
+                None,
+                None,
+                start,
+            );
+        } else {
+            let details = if self.options.verbose {
+                Some(
+                    changes
+                        .iter()
+                        .take(5)
+                        .map(std::string::ToString::to_string)
+                        .collect::<Vec<_>>(),
+                )
             } else {
-                let details = if self.options.verbose {
-                    Some(
-                        changes
-                            .iter()
-                            .take(5)
-                            .map(std::string::ToString::to_string)
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    None
-                };
+                None
+            };
 
-                self.add_result(
-                    "Repository",
-                    "git_status",
-                    &format!("{} uncommitted changes", changes.len()),
-                    ValidationStatus::Warning,
-                    None,
-                    details,
-                    start,
-                );
-            }
+            self.add_result(
+                "Repository",
+                "git_status",
+                &format!("{} uncommitted changes", changes.len()),
+                ValidationStatus::Warning,
+                None,
+                details,
+                start,
+            );
         }
 
         Ok(())
@@ -910,6 +994,25 @@ impl Doctor {
     fn check_profiles(&mut self) -> Result<()> {
         let start = Instant::now();
 
+        // A missing manifest is not "0 profiles": every other consumer
+        // backfills from the repo folders, and skill.md says DotState owns
+        // this file. Report it with a fix instead of passing. `load` stays
+        // write-free here, so the rebuild happens in the fix, not the check.
+        if !ProfileManifest::manifest_path(&self.config.repo_path).exists() {
+            self.add_result(
+                "Profiles",
+                "manifest",
+                "No profile manifest found in the repository",
+                ValidationStatus::Warning,
+                Some("Rebuild manifest"),
+                Some(vec![
+                    "DotState can rebuild it by scanning the repository folders".to_string(),
+                ]),
+                start,
+            );
+            return Ok(());
+        }
+
         match ProfileManifest::load(&self.config.repo_path) {
             Ok(manifest) => {
                 self.add_result(
@@ -954,8 +1057,28 @@ impl Doctor {
                             start,
                         );
 
-                        // Check profile files exist in storage
-                        self.check_profile_files(&profile.name, &profile.synced_files)?;
+                        // Check every file the profile resolves to exists
+                        // in storage: its own list, its ancestors' lists and
+                        // common files (resolve_files walks the whole chain
+                        // and picks the winning layer per file).
+                        let resolve_start = Instant::now();
+                        match manifest.resolve_files(&profile.name) {
+                            Ok(resolved) => self.check_resolved_files(&resolved)?,
+                            Err(e) => {
+                                self.add_result(
+                                    "Profiles",
+                                    "profile_files",
+                                    &format!(
+                                        "Cannot resolve files for profile '{}': {e}",
+                                        profile.name
+                                    ),
+                                    ValidationStatus::Error,
+                                    None,
+                                    None,
+                                    resolve_start,
+                                );
+                            }
+                        }
                     } else {
                         self.add_result(
                             "Profiles",
@@ -969,11 +1092,13 @@ impl Doctor {
                             None,
                             start,
                         );
+                        // No resolvable profile: still check common storage.
+                        if !manifest.common.synced_files.is_empty() {
+                            self.check_common_files(&manifest.common.synced_files)?;
+                        }
                     }
-                }
-
-                // Check common files exist
-                if !manifest.common.synced_files.is_empty() {
+                } else if !manifest.common.synced_files.is_empty() {
+                    // No active profile: common files are the only layer.
                     self.check_common_files(&manifest.common.synced_files)?;
                 }
             }
@@ -993,14 +1118,21 @@ impl Doctor {
         Ok(())
     }
 
-    fn check_profile_files(&mut self, profile_name: &str, files: &[String]) -> Result<()> {
+    /// Check that every file in a resolved set exists in storage at its
+    /// winning layer: `source_profile` is the profile (or `common`) that
+    /// `resolve_files` picked for that path.
+    fn check_resolved_files(&mut self, resolved: &[ResolvedFile]) -> Result<()> {
         let start = Instant::now();
-        let profile_path = self.config.repo_path.join(profile_name);
         let mut missing = Vec::new();
 
-        for file in files {
-            if !profile_path.join(file).exists() {
-                missing.push(file.clone());
+        for file in resolved {
+            let stored = self
+                .config
+                .repo_path
+                .join(&file.source_profile)
+                .join(&file.relative_path);
+            if !stored.exists() {
+                missing.push(format!("{}/{}", file.source_profile, file.relative_path));
             }
         }
 
@@ -1008,7 +1140,10 @@ impl Doctor {
             self.add_result(
                 "Profiles",
                 "profile_files",
-                &format!("All {} profile files exist in storage", files.len()),
+                &format!(
+                    "All {} files exist in storage (including inherited and common)",
+                    resolved.len()
+                ),
                 ValidationStatus::Pass,
                 None,
                 None,
@@ -1018,7 +1153,7 @@ impl Doctor {
             self.add_result(
                 "Profiles",
                 "profile_files",
-                &format!("{} profile files missing from storage", missing.len()),
+                &format!("{} files missing from storage", missing.len()),
                 ValidationStatus::Error,
                 None,
                 Some(missing.iter().take(5).cloned().collect()),
@@ -1168,36 +1303,11 @@ impl Doctor {
             start,
         );
 
-        // Check for orphaned tracking entries
-        let start = Instant::now();
-        let mut orphaned = 0;
-        for tracked in &symlink_mgr.tracking.symlinks {
-            if !tracked.target.exists() && tracked.target.symlink_metadata().is_err() {
-                orphaned += 1;
-            }
-        }
-
-        if orphaned > 0 {
-            self.add_result(
-                "Symlinks",
-                "orphaned",
-                &format!("{orphaned} tracked symlinks missing from disk"),
-                ValidationStatus::Warning,
-                Some("Clean up missing symlinks"),
-                None,
-                start,
-            );
-        } else {
-            self.add_result(
-                "Symlinks",
-                "orphaned",
-                "All tracked symlinks exist on disk",
-                ValidationStatus::Pass,
-                None,
-                None,
-                start,
-            );
-        }
+        // Missing tracked targets are owned by the validity check
+        // (classify_symlink -> Missing -> "Re-activate profile"): it
+        // rebuilds the state the manifest expects. A second report here
+        // with "Clean up missing symlinks" gave the same condition two
+        // opposite remedies in one run.
 
         // Check for untracked expected files
         self.check_untracked_files(&symlink_mgr)?;
@@ -1216,7 +1326,10 @@ impl Doctor {
                 // report that; there is no expected set to compare against.
                 return Ok(());
             };
-            let expected: HashSet<String> = resolved.into_iter().map(|f| f.relative_path).collect();
+            let expected: Vec<(String, String)> = resolved
+                .into_iter()
+                .map(|f| (f.relative_path, f.source_profile))
+                .collect();
 
             let tracked_sources: Vec<&std::path::Path> = symlink_mgr
                 .tracking
@@ -1287,23 +1400,55 @@ impl Doctor {
         let start = Instant::now();
         let symlink_mgr = SymlinkManager::new(self.config.repo_path.clone())?;
 
+        // Winning layer per relative path: a link must point at the copy
+        // resolve_files picks (profile own > ancestors > common), not just
+        // at whatever source the tracking entry happens to record.
+        let winners: HashMap<String, std::path::PathBuf> =
+            ProfileManifest::load(&self.config.repo_path)
+                .and_then(|m| m.resolve_files(&self.config.active_profile))
+                .map(|resolved| {
+                    resolved
+                        .into_iter()
+                        .map(|f| {
+                            (
+                                f.relative_path.clone(),
+                                self.config
+                                    .repo_path
+                                    .join(&f.source_profile)
+                                    .join(&f.relative_path),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        let home = crate::utils::get_home_dir();
+
         let mut invalid = Vec::new();
         let mut broken = Vec::new();
         let mut dangling = Vec::new();
+        let mut not_symlinks = Vec::new();
 
         for tracked in &symlink_mgr.tracking.symlinks {
-            match classify_symlink(tracked) {
+            let relative = tracked
+                .target
+                .strip_prefix(&home)
+                .ok()
+                .map(|p| p.to_string_lossy().to_string());
+            let expected = relative
+                .as_ref()
+                .and_then(|r| winners.get(r))
+                .unwrap_or(&tracked.source);
+            match classify_symlink(tracked, expected) {
                 SymlinkHealth::Ok => {}
                 SymlinkHealth::Missing => broken.push(tracked.target.display().to_string()),
-                SymlinkHealth::NotASymlink => invalid.push(format!(
-                    "{} exists but is not a symlink",
-                    tracked.target.display()
-                )),
+                SymlinkHealth::NotASymlink => {
+                    not_symlinks.push(tracked.target.display().to_string());
+                }
                 SymlinkHealth::WrongTarget(link_target) => invalid.push(format!(
                     "{} -> {} (expected {})",
                     tracked.target.display(),
                     link_target.display(),
-                    tracked.source.display()
+                    expected.display()
                 )),
                 SymlinkHealth::Dangling => dangling.push(tracked.target.display().to_string()),
             }
@@ -1333,11 +1478,41 @@ impl Doctor {
                 Some(vec![
                     "Restore the files into storage (see ~/.dotstate-backups) or remove them from tracking".to_string(),
                 ]),
-                Instant::now(),
+                start,
             );
         }
 
-        if invalid.is_empty() && broken.is_empty() && dangling.is_empty() {
+        if !not_symlinks.is_empty() {
+            // Name the files in the message itself: a real file - possibly
+            // newer than storage - sits where a tracked symlink belongs,
+            // and folding this into "wrong targets" hides that.
+            let mut names = not_symlinks
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if not_symlinks.len() > 3 {
+                names.push_str(&format!(" and {} more", not_symlinks.len() - 3));
+            }
+            self.add_result(
+                "Symlinks",
+                "not-symlink",
+                &format!(
+                    "{} tracked paths hold a real file or directory instead of a symlink: {names}",
+                    not_symlinks.len()
+                ),
+                ValidationStatus::Error,
+                Some("Re-activate profile"),
+                Some(vec![
+                    "Re-activation replaces them with symlinks; the originals are backed up first when backups are enabled".to_string(),
+                ]),
+                start,
+            );
+        }
+
+        if invalid.is_empty() && broken.is_empty() && dangling.is_empty() && not_symlinks.is_empty()
+        {
             self.add_result(
                 "Symlinks",
                 "validity",
@@ -1588,33 +1763,34 @@ impl Doctor {
         }
 
         // Check home directory write permissions
+        // (get_home_dir() honours DOTSTATE_TEST_HOME so tests never touch the
+        // real home; in production it resolves to dirs::home_dir())
         let start = Instant::now();
-        if let Some(home) = dirs::home_dir() {
-            let test_file = home.join(".dotstate_doctor_test");
-            match fs::write(&test_file, "test") {
-                Ok(()) => {
-                    let _ = fs::remove_file(&test_file);
-                    self.add_result(
-                        "Filesystem",
-                        "home_writable",
-                        "Home directory is writable",
-                        ValidationStatus::Pass,
-                        None,
-                        None,
-                        start,
-                    );
-                }
-                Err(e) => {
-                    self.add_result(
-                        "Filesystem",
-                        "home_writable",
-                        &format!("Home directory not writable: {e}"),
-                        ValidationStatus::Error,
-                        None,
-                        None,
-                        start,
-                    );
-                }
+        let home = crate::utils::get_home_dir();
+        let test_file = home.join(".dotstate_doctor_test");
+        match fs::write(&test_file, "test") {
+            Ok(()) => {
+                let _ = fs::remove_file(&test_file);
+                self.add_result(
+                    "Filesystem",
+                    "home_writable",
+                    "Home directory is writable",
+                    ValidationStatus::Pass,
+                    None,
+                    None,
+                    start,
+                );
+            }
+            Err(e) => {
+                self.add_result(
+                    "Filesystem",
+                    "home_writable",
+                    &format!("Home directory not writable: {e}"),
+                    ValidationStatus::Error,
+                    None,
+                    None,
+                    start,
+                );
             }
         }
 
@@ -1696,14 +1872,15 @@ impl Doctor {
     // ========================================================================
 
     fn apply_fixes(&mut self) -> Result<()> {
-        let fixable: Vec<ValidationResult> = self
+        let targets: Vec<usize> = self
             .results
             .iter()
-            .filter(|r| r.fixable && r.status != ValidationStatus::Pass)
-            .cloned()
+            .enumerate()
+            .filter(|(_, r)| r.fixable && r.status != ValidationStatus::Pass)
+            .map(|(i, _)| i)
             .collect();
 
-        if fixable.is_empty() {
+        if targets.is_empty() {
             return Ok(());
         }
 
@@ -1715,22 +1892,49 @@ impl Doctor {
                 "Applying fixes"
                     .with(Color::Cyan)
                     .attribute(Attribute::Bold),
-                format!("({} issues)", fixable.len()).with(Color::DarkGrey)
+                format!("({} issues)", targets.len()).with(Color::DarkGrey)
             );
             println!("{}", "─".repeat(50).with(Color::DarkGrey));
         }
 
-        for issue in fixable {
-            if let Some(action) = &issue.fix_action {
-                let success = self.apply_single_fix(action)?;
-                if !self.options.json_output {
-                    let icon = if success {
-                        "✓".with(Color::Green).to_string()
-                    } else {
-                        "✗".with(Color::Red).to_string()
-                    };
-                    println!("  {icon} {action}");
+        for i in targets {
+            let Some(action) = self.results[i].fix_action.clone() else {
+                continue;
+            };
+
+            // A fix that errors must not abort the loop: the remaining fixes
+            // still run, and the failure is recorded like any other.
+            let outcome = self.apply_single_fix(&action);
+            let success = match &outcome {
+                Ok(success) => *success,
+                Err(e) => {
+                    tracing::warn!("Fix '{action}' failed: {e}");
+                    false
                 }
+            };
+
+            if !self.options.json_output {
+                let icon = if success {
+                    "✓".with(Color::Green).to_string()
+                } else {
+                    "✗".with(Color::Red).to_string()
+                };
+                match &outcome {
+                    Ok(_) => println!("  {icon} {action}"),
+                    Err(e) => println!("  {icon} {action}: {e}"),
+                }
+            }
+
+            if success {
+                self.fixes_applied += 1;
+                // Record the outcome in the result itself, so the summary,
+                // the verdict and the exit code reflect what was repaired
+                // instead of counting every fixable issue as fixed.
+                let result = &mut self.results[i];
+                result.message = format!("Fixed: {}", result.message);
+                result.status = ValidationStatus::Pass;
+                result.fixable = false;
+                result.fix_action = None;
             }
         }
 
@@ -1740,17 +1944,20 @@ impl Doctor {
     fn apply_single_fix(&mut self, action: &str) -> Result<bool> {
         match action {
             "Sync activation state" => {
-                let mut config = self.config.clone();
-                config.profile_activated = false;
-                config.save(&crate::utils::get_config_path())?;
-                Ok(true)
-            }
-            "Clean up missing symlinks" => {
+                // Reconcile in the direction of the config: the tracking file
+                // records which profile the symlinks belong to, so point it
+                // back at the configured profile. The symlink checks then
+                // verify the links themselves on the next run, instead of a
+                // cleared config flag hiding a stale tracking file with live
+                // symlinks.
+                if self.config.active_profile.is_empty() {
+                    return Ok(false);
+                }
                 let mut symlink_mgr = SymlinkManager::new(self.config.repo_path.clone())?;
-                symlink_mgr
-                    .tracking
-                    .symlinks
-                    .retain(|s| s.target.exists() || s.target.symlink_metadata().is_ok());
+                if symlink_mgr.tracking.active_profile == self.config.active_profile {
+                    return Ok(true);
+                }
+                symlink_mgr.tracking.active_profile = self.config.active_profile.clone();
                 symlink_mgr.save_tracking()?;
                 Ok(true)
             }
@@ -1760,37 +1967,45 @@ impl Doctor {
                 if self.config.active_profile.is_empty() {
                     Ok(false)
                 } else {
+                    // Honour the configured backup setting: re-activation
+                    // replaces real home files with symlinks, and with
+                    // backups enabled those originals must be saved first.
                     ProfileService::activate_profile(
                         &self.config.repo_path,
                         &self.config.active_profile,
-                        false,
+                        self.config.backup_enabled,
                     )?;
                     Ok(true)
                 }
             }
             "Rebuild manifest" => {
-                // Re-scan filesystem and rebuild manifest
-                let _ = ProfileManifest::load_or_backfill(&self.config.repo_path)?;
+                // Offered when the manifest is missing, or when `load`
+                // failed (the file exists but cannot be read or parsed) -
+                // `load_or_backfill` would just repeat the failing `load`
+                // in the second case. Move a corrupt file aside - never
+                // delete it, the user may want to recover it - then rebuild
+                // from the repo folders.
+                let manifest_path = ProfileManifest::manifest_path(&self.config.repo_path);
+                if manifest_path.exists() {
+                    // Never overwrite an earlier aside copy: if the fixed
+                    // name is taken, append a counter until the name is
+                    // free, so every failed run keeps its own copy.
+                    let base = manifest_path.with_extension("toml.corrupt");
+                    let mut aside = base.clone();
+                    let mut n = 1;
+                    while aside.exists() {
+                        aside = PathBuf::from(format!("{}-{}", base.display(), n));
+                        n += 1;
+                    }
+                    fs::rename(&manifest_path, &aside)
+                        .context("Failed to move the corrupt manifest aside")?;
+                }
+                let manifest = ProfileManifest::backfill_from_repo(&self.config.repo_path)?;
+                manifest.save(&self.config.repo_path)?;
                 Ok(true)
             }
             _ => Ok(false),
         }
-    }
-}
-
-// Keep the old interface for compatibility (will be removed later)
-impl Doctor {
-    #[allow(dead_code)]
-    #[must_use]
-    pub fn new_legacy(config: Config, fix_mode: bool) -> Self {
-        Self::new(
-            config,
-            DoctorOptions {
-                fix_mode,
-                verbose: false,
-                json_output: false,
-            },
-        )
     }
 }
 
@@ -1808,7 +2023,14 @@ enum SymlinkHealth {
     Dangling,
 }
 
-fn classify_symlink(tracked: &crate::utils::symlink_manager::TrackedSymlink) -> SymlinkHealth {
+/// Classify one tracked symlink against the source it is expected to point
+/// at. `expected` is the winning layer's stored path when the manifest knows
+/// the file (profile own > ancestors > common); callers fall back to the
+/// recorded source otherwise.
+fn classify_symlink(
+    tracked: &crate::utils::symlink_manager::TrackedSymlink,
+    expected: &std::path::Path,
+) -> SymlinkHealth {
     let Ok(metadata) = tracked.target.symlink_metadata() else {
         return SymlinkHealth::Missing;
     };
@@ -1816,7 +2038,7 @@ fn classify_symlink(tracked: &crate::utils::symlink_manager::TrackedSymlink) -> 
         return SymlinkHealth::NotASymlink;
     }
     if let Ok(link_target) = fs::read_link(&tracked.target) {
-        if link_target != tracked.source {
+        if link_target != expected {
             return SymlinkHealth::WrongTarget(link_target);
         }
     }
@@ -1830,16 +2052,22 @@ fn classify_symlink(tracked: &crate::utils::symlink_manager::TrackedSymlink) -> 
 /// Expected files with no tracked link, split into those re-activation can
 /// fix and those inside a home folder that links into the repo (with that
 /// link), which it cannot.
+///
+/// Each expected file carries its winning layer (`source_profile`): a file
+/// counts as tracked only when some tracked source ends with that
+/// layer-qualified path. A tracking entry from a losing layer (e.g. a
+/// common copy shadowed by the profile's own copy) does not cover it.
 fn split_untracked(
-    expected: impl IntoIterator<Item = String>,
+    expected: impl IntoIterator<Item = (String, String)>,
     tracked_sources: &[&std::path::Path],
     home: &std::path::Path,
     repo_path: &std::path::Path,
 ) -> (Vec<String>, Vec<(String, std::path::PathBuf)>) {
     let mut untracked = Vec::new();
     let mut in_linked_folder = Vec::new();
-    for exp in expected {
-        if tracked_sources.iter().any(|s| s.ends_with(&exp)) {
+    for (exp, source_profile) in expected {
+        let winning = std::path::Path::new(&source_profile).join(&exp);
+        if tracked_sources.iter().any(|s| s.ends_with(&winning)) {
             continue;
         }
         match crate::utils::linked_into_repo(&home.join(&exp), repo_path) {
@@ -1876,8 +2104,31 @@ mod tests {
         fs::write(&source, "x").unwrap();
         symlink(&source, &target).unwrap();
         assert_eq!(
-            classify_symlink(&tracked(&target, &source)),
+            classify_symlink(&tracked(&target, &source), &source),
             SymlinkHealth::Ok
+        );
+    }
+
+    #[test]
+    fn classify_rejects_a_link_recorded_from_the_losing_layer() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path().join("common").join(".tmux.conf");
+        let work = dir.path().join("work").join(".tmux.conf");
+        let target = dir.path().join(".tmux.conf");
+        fs::create_dir_all(common.parent().unwrap()).unwrap();
+        fs::create_dir_all(work.parent().unwrap()).unwrap();
+        fs::write(&common, "common content").unwrap();
+        fs::write(&work, "work content").unwrap();
+
+        // The link follows the recorded (common) source ...
+        symlink(&common, &target).unwrap();
+        let entry = tracked(&target, &common);
+        assert_eq!(classify_symlink(&entry, &common), SymlinkHealth::Ok);
+
+        // ... but the work layer wins, so the link is a wrong target.
+        assert_eq!(
+            classify_symlink(&entry, &work),
+            SymlinkHealth::WrongTarget(common.clone())
         );
     }
 
@@ -1890,7 +2141,7 @@ mod tests {
         symlink(&source, &target).unwrap();
         fs::remove_file(&source).unwrap();
         assert_eq!(
-            classify_symlink(&tracked(&target, &source)),
+            classify_symlink(&tracked(&target, &source), &source),
             SymlinkHealth::Dangling
         );
     }
@@ -1905,21 +2156,21 @@ mod tests {
 
         let missing = dir.path().join("missing");
         assert_eq!(
-            classify_symlink(&tracked(&missing, &source)),
+            classify_symlink(&tracked(&missing, &source), &source),
             SymlinkHealth::Missing
         );
 
         let wrong = dir.path().join("wrong");
         symlink(&other, &wrong).unwrap();
         assert_eq!(
-            classify_symlink(&tracked(&wrong, &source)),
+            classify_symlink(&tracked(&wrong, &source), &source),
             SymlinkHealth::WrongTarget(other.clone())
         );
 
         let regular = dir.path().join("regular");
         fs::write(&regular, "z").unwrap();
         assert_eq!(
-            classify_symlink(&tracked(&regular, &source)),
+            classify_symlink(&tracked(&regular, &source), &source),
             SymlinkHealth::NotASymlink
         );
     }
@@ -1939,7 +2190,10 @@ mod tests {
         .unwrap();
 
         let (untracked, linked) = split_untracked(
-            [".agents/skill/SKILL.md".to_string(), ".zshrc".to_string()],
+            [
+                (".agents/skill/SKILL.md".to_string(), "common".to_string()),
+                (".zshrc".to_string(), "common".to_string()),
+            ],
             &[],
             &home,
             &repo,
@@ -1953,5 +2207,44 @@ mod tests {
                 home.join(".agents/skill")
             )]
         );
+    }
+
+    #[test]
+    fn a_tracking_entry_from_the_losing_layer_does_not_cover_the_file() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("common")).unwrap();
+        fs::create_dir_all(repo.join("work")).unwrap();
+
+        // The link is recorded from common, but work's own copy wins.
+        let (untracked, linked) = split_untracked(
+            [(".tmux.conf".to_string(), "work".to_string())],
+            &[repo.join("common/.tmux.conf").as_path()],
+            &home,
+            &repo,
+        );
+
+        assert_eq!(untracked, [".tmux.conf"]);
+        assert_eq!(linked, Vec::<(String, std::path::PathBuf)>::new());
+
+        // A source from the winning layer does cover it.
+        let (untracked, _) = split_untracked(
+            [(".tmux.conf".to_string(), "work".to_string())],
+            &[repo.join("work/.tmux.conf").as_path()],
+            &home,
+            &repo,
+        );
+        assert_eq!(untracked, Vec::<String>::new());
+
+        // Component-wise matching: "subwork" must not satisfy the "work"
+        // layer even though its name ends with it.
+        let (untracked, _) = split_untracked(
+            [(".tmux.conf".to_string(), "work".to_string())],
+            &[repo.join("subwork/.tmux.conf").as_path()],
+            &home,
+            &repo,
+        );
+        assert_eq!(untracked, [".tmux.conf"]);
     }
 }
