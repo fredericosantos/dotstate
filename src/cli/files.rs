@@ -374,6 +374,25 @@ pub fn cmd_move(
     }
 
     let change = SyncService::move_file(config, path, &from, to, &dedupe)?;
+
+    // Keep config.custom_files (the TUI file browser's custom-file list) in
+    // sync with the move, the way add and remove do.
+    let active = config.active_profile.as_str();
+    if from == active || to == active {
+        let mut config = Config::load_or_create(&ctx.config_path)
+            .context("Failed to load configuration")?;
+        if from == active {
+            config.custom_files.retain(|f| f != path);
+        }
+        if to == active
+            && SyncService::is_custom_file(path)
+            && !config.custom_files.iter().any(|f| f == path)
+        {
+            config.custom_files.push(path.to_string());
+        }
+        config.save(&ctx.config_path)?;
+    }
+
     println!(
         "✅ Moved {path} from {} to {}; {}",
         layer_label(&from),
