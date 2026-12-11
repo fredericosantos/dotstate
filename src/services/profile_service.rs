@@ -104,6 +104,13 @@ impl ProfileService {
     /// # Returns
     ///
     /// The sanitized name of the created profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is invalid or already taken, if the copy
+    /// source is not in the manifest, or if the inheritance link is invalid
+    /// (missing parent, cycle, too deep). Nothing is created or persisted on
+    /// those paths.
     pub fn create_profile(
         repo_path: &Path,
         name: &str,
@@ -156,6 +163,14 @@ impl ProfileService {
             ));
         }
 
+        // Add the profile to the in-memory manifest and validate the inheritance
+        // link before touching disk. A dangling parent must not leave the
+        // created folder and copied files behind, nor persist a manifest that
+        // other operations reject. Like `set_inherits`, this validates the whole
+        // manifest, so a manifest that is already invalid blocks the create.
+        manifest.add_profile_with_inherits(sanitized_name.clone(), description, inherits);
+        manifest.validate_inheritance()?;
+
         // Create folder if it doesn't exist
         if !folder_exists {
             std::fs::create_dir_all(&profile_path).context("Failed to create profile directory")?;
@@ -190,9 +205,7 @@ impl ProfileService {
             Vec::new()
         };
 
-        // Add profile to manifest with synced_files and optional inheritance
-        manifest.add_profile_with_inherits(sanitized_name.clone(), description, inherits);
-        // Update synced_files for the newly added profile
+        // Record the copied files for the profile (added to the manifest above)
         manifest.update_synced_files(&sanitized_name, synced_files)?;
         Self::save_manifest(repo_path, &manifest)?;
 
@@ -776,6 +789,49 @@ mod tests {
         );
         let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
         assert!(!manifest.has_profile("dst"));
+    }
+
+    #[test]
+    fn test_create_profile_unknown_parent_leaves_nothing_behind() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("main".to_string(), None);
+        manifest.save(repo).unwrap();
+
+        let result =
+            ProfileService::create_profile(repo, "child", None, Some("ghost".to_string()), None);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("inherits from 'ghost', which does not exist"));
+        assert!(
+            !repo.join("child").exists(),
+            "a rejected create must not leave a folder behind"
+        );
+        let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        assert!(
+            !manifest.has_profile("child"),
+            "a rejected create must not persist the profile"
+        );
+    }
+
+    #[test]
+    fn test_create_profile_with_valid_parent_succeeds() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("parent".to_string(), None);
+        manifest.save(repo).unwrap();
+
+        let created =
+            ProfileService::create_profile(repo, "child", None, Some("parent".to_string()), None)
+                .unwrap();
+        assert_eq!(created, "child");
+        let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        let child = manifest.profiles.iter().find(|p| p.name == "child").unwrap();
+        assert_eq!(child.inherits.as_deref(), Some("parent"));
     }
 
     /// Points `DOTSTATE_TEST_HOME` / `DOTSTATE_TEST_CONFIG_DIR` at a temp tree
