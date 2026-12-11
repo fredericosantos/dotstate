@@ -678,7 +678,9 @@ future_field = "keep me"
         std::fs::write(&config_path, &newer).unwrap();
 
         // Load must refuse with a clear error...
-        let err = Config::load_or_create(&config_path).unwrap_err().to_string();
+        let err = Config::load_or_create(&config_path)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("newer DotState"), "unexpected error: {err}");
 
         // ...and leave the file untouched (no save may drop the unknown field).

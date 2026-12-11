@@ -1,5 +1,5 @@
-use anyhow::{Context, Result};
 use crate::utils::profile_validation::validate_profile_name;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1451,7 +1451,11 @@ synced_files = [".zshrc"]
 
         // The removed profile had no parent, so the child becomes a root
         // instead of pointing at a profile that no longer exists.
-        let child = manifest.profiles.iter().find(|p| p.name == "child").unwrap();
+        let child = manifest
+            .profiles
+            .iter()
+            .find(|p| p.name == "child")
+            .unwrap();
         assert_eq!(child.inherits, None);
         manifest.inheritance_chain("child").unwrap();
         manifest.validate_inheritance().unwrap();

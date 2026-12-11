@@ -737,7 +737,11 @@ mod tests {
             .unwrap();
 
         let manifest = ProfileManifest::load(repo).unwrap();
-        let child = manifest.profiles.iter().find(|p| p.name == "child").unwrap();
+        let child = manifest
+            .profiles
+            .iter()
+            .find(|p| p.name == "child")
+            .unwrap();
         assert_eq!(child.inherits.as_deref(), Some("base"));
         manifest.validate_inheritance().unwrap();
     }

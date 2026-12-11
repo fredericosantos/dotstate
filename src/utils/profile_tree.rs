@@ -185,10 +185,8 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
 /// name (cycle) or hitting a profile missing from the slice. Chain depth is not checked here —
 /// the flag is a display signal, and over-long chains are pathological.
 fn chain_resolves(profiles: &[ProfileInfo], name: &str) -> bool {
-    let by_name: HashMap<&str, &ProfileInfo> = profiles
-        .iter()
-        .map(|p| (p.name.as_str(), p))
-        .collect();
+    let by_name: HashMap<&str, &ProfileInfo> =
+        profiles.iter().map(|p| (p.name.as_str(), p)).collect();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut current = name;
     loop {

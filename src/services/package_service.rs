@@ -727,9 +727,7 @@ impl PackageService {
         // method only checks the destination list, so this is also what
         // rejects clashes with other profiles' lists.
         if !manifest.has_profile(profile) {
-            return Err(anyhow::anyhow!(
-                "Profile '{profile}' not found in manifest"
-            ));
+            return Err(anyhow::anyhow!("Profile '{profile}' not found in manifest"));
         }
         let package = manifest
             .profiles
@@ -791,9 +789,7 @@ impl PackageService {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Common package index {index} out of bounds"))?;
         if !manifest.has_profile(profile) {
-            return Err(anyhow::anyhow!(
-                "Profile '{profile}' not found in manifest"
-            ));
+            return Err(anyhow::anyhow!("Profile '{profile}' not found in manifest"));
         }
         let mut after = manifest.clone();
         after.common.packages.remove(index);
@@ -1539,7 +1535,9 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p.name == "git"));
-        assert!(PackageService::get_common_packages(repo).unwrap().is_empty());
+        assert!(PackageService::get_common_packages(repo)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1553,7 +1551,9 @@ mod tests {
         PackageService::move_package_to_common(repo, "work", index).unwrap();
 
         assert_eq!(PackageService::get_common_packages(repo).unwrap().len(), 1);
-        assert!(PackageService::get_packages(repo, "work").unwrap().is_empty());
+        assert!(PackageService::get_packages(repo, "work")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1570,7 +1570,10 @@ mod tests {
             .unwrap()
             .packages
             .push(make_pkg_with("git", PackageManager::Brew));
-        manifest.common.packages.push(make_pkg_with("git", PackageManager::Apt));
+        manifest
+            .common
+            .packages
+            .push(make_pkg_with("git", PackageManager::Apt));
         manifest.save(repo).unwrap();
 
         // Moving git/apt from common into `work` would leave work resolving
@@ -1579,7 +1582,9 @@ mod tests {
         assert!(msg.contains("inherited from 'base'"), "{msg}");
         // Nothing moved.
         assert_eq!(PackageService::get_common_packages(repo).unwrap().len(), 1);
-        assert!(PackageService::get_packages(repo, "work").unwrap().is_empty());
+        assert!(PackageService::get_packages(repo, "work")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1590,7 +1595,9 @@ mod tests {
 
         PackageService::move_package_from_common(repo, "work", 0).unwrap();
 
-        assert!(PackageService::get_common_packages(repo).unwrap().is_empty());
+        assert!(PackageService::get_common_packages(repo)
+            .unwrap()
+            .is_empty());
         assert_eq!(PackageService::get_packages(repo, "work").unwrap().len(), 1);
     }
 }
