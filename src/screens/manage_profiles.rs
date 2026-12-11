@@ -334,7 +334,6 @@ impl ManageProfilesScreen {
             &config.repo_path,
             old_name,
             new_name,
-            is_active,
             config.backup_enabled,
         ) {
             Ok(outcome) => {

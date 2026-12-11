@@ -41,10 +41,10 @@ pub struct ProfileActivationResult {
 pub struct RenameOutcome {
     /// The sanitized new profile name.
     pub name: String,
-    /// Set when the renamed profile was active but its symlinks could not be
-    /// updated. The rename itself is already persisted (folder and manifest),
-    /// so this is a warning, not a failure: the caller must still update its
-    /// config to the new name and tell the user to re-activate the profile.
+    /// Set when the renamed profile's symlinks could not be updated. The
+    /// rename itself is already persisted (folder and manifest), so this is
+    /// a warning, not a failure: the caller must still update its config to
+    /// the new name and tell the user to re-activate the profile.
     pub symlink_error: Option<String>,
 }
 
@@ -322,38 +322,43 @@ impl ProfileService {
 
         // Step 2: Activate new profile with resolved files (includes inherited + common)
         let created = match symlink_mgr.activate_resolved(target_profile_name, &resolved_files) {
-            Ok(ops) => ops,
-            Err(e) => {
-                error!(
-                    "Failed to activate profile '{}': {}",
-                    target_profile_name, e
-                );
-                // Attempt rollback: resolve old profile files lazily (only needed on failure)
-                warn!("Attempting rollback to profile '{}'", old_profile_name);
-                let rollback_result =
-                    manifest
-                        .resolve_files(old_profile_name)
-                        .and_then(|old_files| {
-                            symlink_mgr.activate_resolved(old_profile_name, &old_files)
-                        });
-                if let Err(rollback_err) = rollback_result {
-                    error!(
-                        "Rollback also failed for profile '{}': {}",
-                        old_profile_name, rollback_err
+            Ok(ops) => {
+                // Individual links can still fail even when the call itself
+                // succeeded (missing source, link guard). Do not count them
+                // as created or announce a half-switched home as a success.
+                let failures: Vec<String> = ops
+                    .iter()
+                    .filter_map(|op| match &op.status {
+                        OperationStatus::Failed(msg) => {
+                            Some(format!("{}: {msg}", op.target.display()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if failures.is_empty() {
+                    ops
+                } else {
+                    let cause = anyhow::anyhow!(
+                        "{} link(s) failed to create: {}",
+                        failures.len(),
+                        failures.join("; ")
                     );
-                    return Err(anyhow::anyhow!(
-                        "Failed to activate new profile '{target_profile_name}': {e}. \
-                         Rollback to '{old_profile_name}' also failed: {rollback_err}. \
-                         Run 'dotstate activate' to restore symlinks."
+                    return Err(Self::rollback_failed_switch(
+                        &manifest,
+                        &mut symlink_mgr,
+                        old_profile_name,
+                        target_profile_name,
+                        cause,
                     ));
                 }
-                warn!(
-                    "Rollback succeeded — old profile '{}' restored",
-                    old_profile_name
-                );
-                return Err(anyhow::anyhow!(
-                    "Failed to activate profile '{target_profile_name}': {e}. \
-                     Rolled back to '{old_profile_name}'."
+            }
+            Err(e) => {
+                return Err(Self::rollback_failed_switch(
+                    &manifest,
+                    &mut symlink_mgr,
+                    old_profile_name,
+                    target_profile_name,
+                    e,
                 ));
             }
         };
@@ -392,6 +397,47 @@ impl ProfileService {
         })
     }
 
+    /// Roll a failed switch back to the old profile and build the error that
+    /// reports what went wrong.
+    fn rollback_failed_switch(
+        manifest: &ProfileManifest,
+        symlink_mgr: &mut SymlinkManager,
+        old_profile_name: &str,
+        target_profile_name: &str,
+        cause: anyhow::Error,
+    ) -> anyhow::Error {
+        error!(
+            "Failed to activate profile '{}': {}",
+            target_profile_name, cause
+        );
+        // Attempt rollback: resolve old profile files lazily (only needed on failure)
+        warn!("Attempting rollback to profile '{}'", old_profile_name);
+        let rollback_result = manifest
+            .resolve_files(old_profile_name)
+            .and_then(|old_files| symlink_mgr.activate_resolved(old_profile_name, &old_files));
+
+        if let Err(rollback_err) = rollback_result {
+            error!(
+                "Rollback also failed for profile '{}': {}",
+                old_profile_name, rollback_err
+            );
+            return anyhow::anyhow!(
+                "Failed to activate new profile '{target_profile_name}': {cause}. \
+                 Rollback to '{old_profile_name}' also failed: {rollback_err}. \
+                 Run 'dotstate activate' to restore symlinks."
+            );
+        }
+
+        warn!(
+            "Rollback succeeded — old profile '{}' restored",
+            old_profile_name
+        );
+        anyhow::anyhow!(
+            "Failed to activate profile '{target_profile_name}': {cause}. \
+             Rolled back to '{old_profile_name}'."
+        )
+    }
+
     /// Rename a profile.
     ///
     /// # Arguments
@@ -399,13 +445,12 @@ impl ProfileService {
     /// * `repo_path` - Path to the repository.
     /// * `old_name` - Current name of the profile.
     /// * `new_name` - New name for the profile.
-    /// * `is_active` - Whether this is the active profile.
     /// * `backup_enabled` - Whether to enable backups during rename.
     ///
     /// # Returns
     ///
     /// The rename outcome: the sanitized new name, plus a warning if the
-    /// active profile's symlinks could not be updated. A symlink failure does
+    /// renamed profile's symlinks could not be updated. A symlink failure does
     /// not fail the rename: the folder and manifest are already persisted at
     /// that point, and rolling back would destroy the rename. Callers must
     /// update their config to the new name even when the warning is set.
@@ -413,7 +458,6 @@ impl ProfileService {
         repo_path: &Path,
         old_name: &str,
         new_name: &str,
-        is_active: bool,
         backup_enabled: bool,
     ) -> Result<RenameOutcome> {
         // Validate new name
@@ -451,27 +495,56 @@ impl ProfileService {
         manifest.rename_profile(old_name, &sanitized_name)?;
         Self::save_manifest(repo_path, &manifest)?;
 
-        // Update symlinks if the profile is active. The folder and manifest are
-        // already renamed and saved at this point, so a failure here cannot be
-        // rolled back without destroying the rename — and returning Err would
-        // leave the caller's config pointing at the old name, which no longer
-        // exists. Report the failure as a warning instead.
+        // Update symlinks whenever tracking holds links from this profile's
+        // folder: an inactive profile can still own live links (the active
+        // profile may inherit files from it). The manager update is a no-op
+        // when there are no such entries. The folder and manifest are
+        // already renamed and saved at this point, so a failure here cannot
+        // be rolled back without destroying the rename — and returning Err
+        // would leave the caller's config pointing at the old name, which no
+        // longer exists. Report the failure as a warning instead.
         let mut symlink_error = None;
-        if is_active {
-            let result = SymlinkManager::new_with_backup(repo_path.to_path_buf(), backup_enabled)
-                .and_then(|mut symlink_mgr| symlink_mgr.rename_profile(old_name, &sanitized_name));
-            match result {
-                Ok(ops) => {
-                    let success_count = ops
-                        .iter()
-                        .filter(|op| op.status == OperationStatus::Success)
-                        .count();
-                    info!("Updated {} symlinks for renamed profile", success_count);
+        let result = SymlinkManager::new_with_backup(repo_path.to_path_buf(), backup_enabled)
+            .and_then(|mut symlink_mgr| symlink_mgr.rename_profile(old_name, &sanitized_name));
+        match result {
+            Ok(ops) => {
+                // The remove step of a rename always reports Failed: the
+                // old source folder is already renamed, so there is nothing
+                // to restore from, even when the rename works. Only the
+                // creations matter: a Failed op whose source is under the
+                // new folder means a link could not be re-created.
+                let new_folder = repo_path.join(&sanitized_name);
+                let failed: Vec<_> = ops
+                    .iter()
+                    .filter(|op| {
+                        matches!(op.status, OperationStatus::Failed(_))
+                            && op.source.starts_with(&new_folder)
+                    })
+                    .collect();
+                if !failed.is_empty() {
+                    error!(
+                        "Failed to re-create {} symlink(s) after renaming the profile",
+                        failed.len()
+                    );
+                    symlink_error = Some(format!(
+                        "{} symlink(s) could not be re-created: {}",
+                        failed.len(),
+                        failed
+                            .iter()
+                            .map(|op| op.target.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
                 }
-                Err(e) => {
-                    error!("Failed to update symlinks after rename: {}", e);
-                    symlink_error = Some(format!("{e:#}"));
-                }
+                let success_count = ops
+                    .iter()
+                    .filter(|op| op.status == OperationStatus::Success)
+                    .count();
+                info!("Updated {} symlinks for renamed profile", success_count);
+            }
+            Err(e) => {
+                error!("Failed to update symlinks after rename: {}", e);
+                symlink_error = Some(format!("{e:#}"));
             }
         }
 
@@ -1043,8 +1116,7 @@ mod tests {
             env.home().join("blocked").join("file"),
         ));
 
-        let outcome =
-            ProfileService::rename_profile(&repo, "work", "renamed", true, false).unwrap();
+        let outcome = ProfileService::rename_profile(&repo, "work", "renamed", false).unwrap();
 
         // The rename is already persisted, so it must not be reported as a
         // failure — the caller would keep its config on the old name. The
@@ -1075,8 +1147,7 @@ mod tests {
         let target = env.home().join(".config").join("file");
         env.write_tracking(&tracked_link(&repo, ".config/file", target.clone()));
 
-        let outcome =
-            ProfileService::rename_profile(&repo, "work", "renamed", true, false).unwrap();
+        let outcome = ProfileService::rename_profile(&repo, "work", "renamed", false).unwrap();
         assert_eq!(outcome.name, "renamed");
         assert!(outcome.symlink_error.is_none());
 

@@ -8,6 +8,10 @@ use tracing::{debug, error, info, warn};
 
 /// Current version of the symlinks.json file format.
 /// Increment this when making breaking changes to the schema.
+///
+/// A build refuses to load a tracking file whose version is newer than this
+/// value, because serde would silently drop any fields it does not know
+/// about on the next save (same policy as the profile manifest).
 const CURRENT_VERSION: u32 = 1;
 
 /// Represents a symlink operation (create or remove)
@@ -30,7 +34,6 @@ pub enum OperationStatus {
     Success,
     Failed(String),
     Skipped(String),
-    RolledBack,
 }
 
 /// A path that would stop a link from being created (see `find_activation_obstacles`).
@@ -61,19 +64,6 @@ pub fn format_obstacles(obstacles: &[ActivationObstacle]) -> String {
         .join("\n")
 }
 
-/// Report of a profile switch operation
-#[derive(Debug)]
-pub struct SwitchReport {
-    /// Symlinks that were removed (old profile)
-    pub removed: Vec<SymlinkOperation>,
-    /// Symlinks that were created (new profile)
-    pub created: Vec<SymlinkOperation>,
-    /// Any errors that occurred
-    pub errors: Vec<(PathBuf, String)>,
-    /// Whether a rollback was performed
-    pub rollback_performed: bool,
-}
-
 /// Preview of what would happen during a switch
 #[derive(Debug)]
 /// Preview of what would happen during a profile switch (dry run)
@@ -99,6 +89,8 @@ pub struct TrackedSymlink {
 /// Tracking data for all symlinks we manage
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SymlinkTracking {
+    /// Files without this field are v0 (see `crate::utils::versioned`).
+    #[serde(default)]
     pub version: u32,
     pub active_profile: String,
     pub symlinks: Vec<TrackedSymlink>,
@@ -184,7 +176,22 @@ impl SymlinkManager {
         let mut tracking: SymlinkTracking = if tracking_file.exists() {
             let data =
                 fs::read_to_string(&tracking_file).context("Failed to read tracking file")?;
-            serde_json::from_str(&data).context("Failed to parse tracking file")?
+            let tracking: SymlinkTracking =
+                serde_json::from_str(&data).context("Failed to parse tracking file")?;
+
+            // Refuse files written by a newer DotState, like the profile
+            // manifest does: serde would silently drop any fields it does
+            // not know about on the next save.
+            if tracking.version > CURRENT_VERSION {
+                anyhow::bail!(
+                    "Tracking file {tracking_file:?} has version {}, but this build of \
+                     DotState only supports up to version {CURRENT_VERSION}. It was written \
+                     by a newer DotState; saving would silently drop data. Upgrade DotState \
+                     to continue.",
+                    tracking.version
+                );
+            }
+            tracking
         } else {
             SymlinkTracking::default()
         };
@@ -222,22 +229,11 @@ impl SymlinkManager {
         })
     }
 
-    /// Activate a profile by creating all its symlinks
-    pub fn activate_profile(
-        &mut self,
-        profile_name: &str,
-        files: &[String],
-    ) -> Result<Vec<SymlinkOperation>> {
-        let resolved =
-            crate::utils::profile_manifest::ResolvedFile::from_files(profile_name, files);
-        self.activate_resolved(profile_name, &resolved)
-    }
-
     /// Activate a profile using resolved files from inheritance chain.
     ///
-    /// Unlike `activate_profile`, this method accepts files that may come from
-    /// different profile directories (due to inheritance). Each `ResolvedFile`
-    /// specifies which profile folder (or "common") contains the file.
+    /// Accepts files that may come from different profile directories (due to
+    /// inheritance). Each `ResolvedFile` specifies which profile folder (or
+    /// "common") contains the file.
     ///
     /// # Arguments
     /// * `profile_name` - The active profile name (for tracking)
@@ -265,8 +261,9 @@ impl SymlinkManager {
         );
 
         // Refuse before any change: a blocked link would otherwise fail part-way
-        // and leave the home directory half-activated.
-        let obstacles = self.find_activation_obstacles_with_home(resolved_files, home_dir);
+        // and leave the home directory half-activated. Plain activation removes
+        // nothing first, so even a tracked ancestor link is an obstacle here.
+        let obstacles = self.find_activation_obstacles_with_home(resolved_files, home_dir, false);
         if !obstacles.is_empty() {
             anyhow::bail!(
                 "Cannot activate '{profile_name}': {} path(s) would block the links. \
@@ -318,11 +315,6 @@ impl SymlinkManager {
         Ok(operations)
     }
 
-    /// Deactivate a profile by removing its symlinks
-    pub fn deactivate_profile(&mut self, profile_name: &str) -> Result<Vec<SymlinkOperation>> {
-        self.deactivate_profile_with_restore(profile_name, true)
-    }
-
     /// Deactivate all symlinks, optionally restoring original files.
     ///
     /// This deactivates the ENTIRE app - all profile symlinks AND common file symlinks.
@@ -360,6 +352,11 @@ impl SymlinkManager {
         let common_path = self.repo_path.join("common");
         if common_path.exists() {
             let home_dir = crate::utils::get_home_dir();
+            // Canonicalize for the containment check below (see
+            // is_our_symlink): the repo may be reached through a symlink,
+            // and the link target may be stored in canonical form.
+            let common_real =
+                fs::canonicalize(&common_path).unwrap_or_else(|_| common_path.clone());
 
             // Recursively collect all files in common directory
             fn collect_common_files(dir: &Path, base: &Path, files: &mut Vec<PathBuf>) {
@@ -396,7 +393,9 @@ impl SymlinkManager {
                             link_target
                         };
 
-                        if resolved.starts_with(&common_path) {
+                        let resolved_real = fs::canonicalize(&resolved).unwrap_or(resolved);
+
+                        if resolved_real.starts_with(&common_real) {
                             // Check if we already processed this in tracked symlinks
                             let already_processed =
                                 operations.iter().any(|op| op.target == target_path);
@@ -443,20 +442,24 @@ impl SymlinkManager {
     /// Only real obstacles are reported: an ancestor of a link target that is a file,
     /// a dangling symlink, a symlink to a file, or a symlink into the dotfiles repo
     /// (the new link would then point at itself). Symlinked ancestor directories
-    /// that resolve elsewhere are fine, and so are ancestors this manager tracks:
-    /// they are removed before the new links are created.
+    /// that resolve elsewhere are fine. An ancestor this manager tracks is exempt
+    /// only when the caller removes tracked links first (profile switching);
+    /// plain activation leaves them in place, so it reports them as obstacles too.
     pub fn find_activation_obstacles(
         &self,
         resolved_files: &[crate::utils::profile_manifest::ResolvedFile],
     ) -> Vec<ActivationObstacle> {
         let home_dir = crate::utils::get_home_dir();
-        self.find_activation_obstacles_with_home(resolved_files, &home_dir)
+        // Callers of this public check run it before removing the old
+        // profile's links, so tracked ancestor links are not obstacles.
+        self.find_activation_obstacles_with_home(resolved_files, &home_dir, true)
     }
 
     fn find_activation_obstacles_with_home(
         &self,
         resolved_files: &[crate::utils::profile_manifest::ResolvedFile],
         home_dir: &Path,
+        tracked_links_removed_first: bool,
     ) -> Vec<ActivationObstacle> {
         let repo_real =
             fs::canonicalize(&self.repo_path).unwrap_or_else(|_| self.repo_path.clone());
@@ -478,7 +481,9 @@ impl SymlinkManager {
                     break; // missing from here down: it will be created
                 };
                 let reason = if meta.file_type().is_symlink() {
-                    if self.tracking.symlinks.iter().any(|s| s.target == ancestor) {
+                    if tracked_links_removed_first
+                        && self.tracking.symlinks.iter().any(|s| s.target == ancestor)
+                    {
                         break; // our own link: removed before activation
                     }
                     match fs::metadata(&ancestor) {
@@ -512,60 +517,6 @@ impl SymlinkManager {
         }
 
         obstacles
-    }
-
-    /// Switch from one profile to another
-    pub fn switch_profile(
-        &mut self,
-        from: &str,
-        to: &str,
-        to_files: &[String],
-    ) -> Result<SwitchReport> {
-        info!("Switching profile: {} -> {}", from, to);
-
-        let mut report = SwitchReport {
-            removed: Vec::new(),
-            created: Vec::new(),
-            errors: Vec::new(),
-            rollback_performed: false,
-        };
-
-        // Step 1: Deactivate old profile WITHOUT restoring files
-        // We don't restore because we're about to activate a new profile
-        // which will either create new symlinks or leave files unmanaged
-        match self.deactivate_profile_with_restore(from, false) {
-            Ok(ops) => report.removed = ops,
-            Err(e) => {
-                error!("Failed to deactivate profile {}: {}", from, e);
-                report.errors.push((PathBuf::from(from), e.to_string()));
-                return Ok(report);
-            }
-        }
-
-        // Step 2: Activate new profile
-        match self.activate_profile(to, to_files) {
-            Ok(ops) => report.created = ops,
-            Err(e) => {
-                error!("Failed to activate profile {}: {}", to, e);
-                report.errors.push((PathBuf::from(to), e.to_string()));
-
-                // Attempt rollback - reactivate the old profile
-                // Note: We don't have access to the old profile's files here,
-                // so rollback is limited. The caller should handle this better.
-                warn!("Attempting rollback to profile: {}", from);
-                // Rollback requires the profile's file list, which we don't have here
-                // This is a limitation - rollback should be handled at a higher level
-                report.rollback_performed = false;
-                report.errors.push((
-                    PathBuf::from("rollback"),
-                    format!(
-                        "Rollback not fully supported - profile '{from}' may need manual reactivation"
-                    ),
-                ));
-            }
-        }
-
-        Ok(report)
     }
 
     /// Preview what would happen during a switch (dry run)
@@ -633,7 +584,11 @@ impl SymlinkManager {
         }
 
         // Second check: does it point to our repo?
-        // This catches untracked symlinks that were created before tracking was implemented
+        // This catches untracked symlinks that were created before tracking was implemented.
+        // Canonicalize both sides, like find_activation_obstacles and
+        // linked_into_repo do: the repo may be reached through a symlink (or
+        // the link target may be stored canonicalized), and a lexical
+        // comparison would call our own link "not ours".
         if let Ok(link_target) = fs::read_link(path) {
             let resolved = if link_target.is_absolute() {
                 link_target
@@ -643,7 +598,11 @@ impl SymlinkManager {
                 link_target
             };
 
-            if resolved.starts_with(&self.repo_path) {
+            let repo_real =
+                fs::canonicalize(&self.repo_path).unwrap_or_else(|_| self.repo_path.clone());
+            let resolved_real = fs::canonicalize(&resolved).unwrap_or(resolved);
+
+            if resolved_real.starts_with(&repo_real) {
                 return Ok(true);
             }
         }
@@ -652,6 +611,9 @@ impl SymlinkManager {
     }
 
     /// Create a symlink, backing up any existing file
+    ///
+    /// With backups disabled, an existing real file or directory at the
+    /// target is deleted without a copy.
     fn create_symlink(
         &self,
         source: &Path,
@@ -755,8 +717,17 @@ impl SymlinkManager {
                                         ) {
                                             Ok(backup) => backup_path = Some(backup),
                                             Err(e) => {
-                                                warn!("Failed to backup file pointed to by symlink {:?}: {}", target, e);
-                                                // Continue anyway - we'll still remove the symlink
+                                                // Never displace what we could not back up:
+                                                // leave the symlink in place.
+                                                return Ok(SymlinkOperation {
+                                                    source: source.to_path_buf(),
+                                                    target: target.to_path_buf(),
+                                                    backup: None,
+                                                    status: OperationStatus::Failed(format!(
+                                                        "Backup of the file behind {target:?} failed ({e}); the symlink was left in place"
+                                                    )),
+                                                    timestamp,
+                                                });
                                             }
                                         }
                                     }
@@ -769,14 +740,23 @@ impl SymlinkManager {
                         format!("Failed to remove existing symlink: {target:?}")
                     })?;
                 } else if metadata.is_file() || metadata.is_dir() {
-                    // It's a real file or directory, back it up
+                    // It's a real file or directory: back it up before removing
+                    // it. If the backup fails, refuse to touch the file:
+                    // deleting it would destroy the user's only copy.
                     if let Some(ref session) = self.backup_session {
                         if let Some(ref backup_mgr) = self.backup_manager {
                             match backup_mgr.backup_path(session, target, relative_name) {
                                 Ok(backup) => backup_path = Some(backup),
                                 Err(e) => {
-                                    warn!("Failed to backup {:?}: {}", target, e);
-                                    // Continue anyway - we'll still remove/replace the file
+                                    return Ok(SymlinkOperation {
+                                        source: source.to_path_buf(),
+                                        target: target.to_path_buf(),
+                                        backup: None,
+                                        status: OperationStatus::Failed(format!(
+                                            "Backup of {target:?} failed ({e}); the file was left untouched"
+                                        )),
+                                        timestamp,
+                                    });
                                 }
                             }
                         }
@@ -833,7 +813,8 @@ impl SymlinkManager {
         })
     }
 
-    /// Remove a symlink, restoring backup if it exists, or copying from repo if no backup
+    /// Remove a symlink, restoring the repo copy first (source of truth) and
+    /// falling back to the backup only when the repo file is gone.
     fn remove_symlink_with_restore(&self, tracked: &TrackedSymlink) -> Result<SymlinkOperation> {
         let timestamp = Utc::now();
         info!("Removing symlink: {:?}", tracked.target);
@@ -1035,7 +1016,8 @@ impl SymlinkManager {
         })
     }
 
-    /// Remove a symlink, restoring backup if it exists (legacy method, calls `remove_symlink_with_restore`)
+    /// Remove a symlink, restoring the repo copy first and the backup only as
+    /// a last resort (legacy method, calls `remove_symlink_with_restore`)
     fn remove_symlink(&self, tracked: &TrackedSymlink) -> Result<SymlinkOperation> {
         self.remove_symlink_with_restore(tracked)
     }
@@ -1159,7 +1141,21 @@ impl SymlinkManager {
             return Ok(operations);
         }
 
-        // Update each symlink
+        // Start a backup session: removing the old link restores the user's
+        // original from its backup onto the target, and `create_symlink`
+        // must back that file up again before replacing it. Without a
+        // session the restored original would be deleted with no copy left.
+        if self.backup_enabled && self.backup_session.is_none() {
+            if let Some(ref backup_mgr) = self.backup_manager {
+                self.backup_session = Some(backup_mgr.create_backup_session()?);
+                debug!("Created backup session: {:?}", self.backup_session);
+            }
+        }
+
+        // Update each symlink. The tracking entry for a target is rewritten
+        // right after its remove/create pair, so tracking never claims a link
+        // that was not created and never keeps an entry whose source folder
+        // is gone.
         for symlink in &profile_symlinks {
             // Calculate new source path
             let relative_path = match symlink.source.strip_prefix(&old_profile_path) {
@@ -1178,40 +1174,78 @@ impl SymlinkManager {
             let relative_name = relative_path.to_string_lossy().to_string();
 
             // Remove old symlink
-            let remove_op = self.remove_symlink(symlink)?;
+            let remove_op = match self.remove_symlink(symlink) {
+                Ok(op) => op,
+                Err(e) => {
+                    // Persist what has been rewritten so far, then fail.
+                    let _ = self.save_tracking();
+                    return Err(e.context(format!(
+                        "Failed to remove the old symlink for {:?}",
+                        symlink.target
+                    )));
+                }
+            };
             operations.push(remove_op);
 
             // Create new symlink pointing to new source
-            let create_op = self.create_symlink(&new_source, &symlink.target, &relative_name)?;
+            let create_op = match self.create_symlink(&new_source, &symlink.target, &relative_name)
+            {
+                Ok(op) => op,
+                Err(e) => {
+                    // The old link is already gone: drop its entry so
+                    // tracking does not claim a link that no longer
+                    // exists, then fail.
+                    self.tracking
+                        .symlinks
+                        .retain(|s| s.target != symlink.target);
+                    let _ = self.save_tracking();
+                    return Err(e.context(format!(
+                        "Failed to re-link {:?} after renaming the profile",
+                        symlink.target
+                    )));
+                }
+            };
+
+            // Replace this target's entry with one that matches the disk.
+            self.tracking
+                .symlinks
+                .retain(|s| s.target != symlink.target);
+            if matches!(
+                create_op.status,
+                OperationStatus::Success | OperationStatus::Skipped(_)
+            ) {
+                self.tracking.symlinks.push(TrackedSymlink {
+                    target: symlink.target.clone(),
+                    source: new_source,
+                    created_at: symlink.created_at,
+                    // Keep the oldest backup that still exists: it holds the
+                    // user's original. The restore moved the old backup onto
+                    // the target in the normal flow, so it is usually gone
+                    // and the re-linked backup takes its place.
+                    backup: symlink
+                        .backup
+                        .clone()
+                        .filter(|p| p.exists())
+                        .or_else(|| create_op.backup.clone()),
+                });
+            } else {
+                let status = match &create_op.status {
+                    OperationStatus::Failed(msg) => msg.clone(),
+                    other => format!("{other:?}"),
+                };
+                warn!(
+                    "Profile rename: {} was not re-linked ({status}); its tracking entry was dropped",
+                    symlink.target.display()
+                );
+            }
+
             operations.push(create_op);
         }
 
-        // Update tracking: remove old entries and add new ones
+        // Safety net: no entry may still point into the renamed folder.
         self.tracking
             .symlinks
             .retain(|s| !s.source.starts_with(&old_profile_path));
-
-        // Add updated entries
-        for symlink in &profile_symlinks {
-            let relative_path = match symlink.source.strip_prefix(&old_profile_path) {
-                Ok(path) => path,
-                Err(e) => {
-                    error!(
-                        "Failed to get relative path from {:?}: {}",
-                        symlink.source, e
-                    );
-                    continue;
-                }
-            };
-            let new_source = new_profile_path.join(relative_path);
-
-            self.tracking.symlinks.push(TrackedSymlink {
-                target: symlink.target.clone(),
-                source: new_source,
-                created_at: symlink.created_at,
-                backup: symlink.backup.clone(),
-            });
-        }
 
         // Update active profile name if this was the active profile
         if self.tracking.active_profile == old_name {
@@ -1288,37 +1322,10 @@ impl SymlinkManager {
         Ok(operation)
     }
 
-    /// Ensure all files in a profile have their symlinks created.
-    ///
-    /// This is an efficient "reconciliation" method that only creates symlinks for files
-    /// that are missing them. It's perfect for after pulling changes from remote, where
-    /// new files may have been added but their symlinks don't exist locally yet.
-    ///
-    /// Unlike `activate_profile`, this does NOT remove any existing symlinks - it only
-    /// adds missing ones.
-    ///
-    /// # Arguments
-    ///
-    /// * `profile_name` - Name of the profile
-    /// * `files` - List of files that should have symlinks (relative paths)
-    ///
-    /// # Returns
-    ///
-    /// A tuple of (`created_count`, `skipped_count`, errors)
-    pub fn ensure_profile_symlinks(
-        &mut self,
-        profile_name: &str,
-        files: &[String],
-    ) -> Result<(usize, usize, Vec<String>)> {
-        let resolved =
-            crate::utils::profile_manifest::ResolvedFile::from_files(profile_name, files);
-        self.ensure_resolved_symlinks(profile_name, &resolved)
-    }
-
     /// Ensure all resolved files have their symlinks created.
     ///
-    /// Like `ensure_profile_symlinks` but works with `ResolvedFile` entries
-    /// that may come from different profile directories due to inheritance.
+    /// Works with `ResolvedFile` entries that may come from different profile
+    /// directories due to inheritance.
     /// Only creates missing symlinks; does NOT remove existing ones.
     pub fn ensure_resolved_symlinks(
         &mut self,
@@ -1335,6 +1342,7 @@ impl SymlinkManager {
         let mut created_count = 0;
         let mut skipped_count = 0;
         let mut adopted = false;
+        let mut profile_recorded = false;
         let mut errors = Vec::new();
 
         // Create backup session if backups are enabled
@@ -1383,6 +1391,16 @@ impl SymlinkManager {
                             );
                             // A correct link made by hand is ours from now on.
                             adopted |= self.adopt(&source, &target);
+
+                            // Adoption must record the active profile too,
+                            // not only creations: an empty active_profile
+                            // makes ensure_common_symlinks re-link files the
+                            // active profile overrides.
+                            if self.tracking.active_profile.is_empty() {
+                                self.tracking.active_profile = profile_name.to_string();
+                                profile_recorded = true;
+                            }
+
                             skipped_count += 1;
                             continue;
                         }
@@ -1429,7 +1447,7 @@ impl SymlinkManager {
             }
         }
 
-        if created_count > 0 || adopted {
+        if created_count > 0 || adopted || profile_recorded {
             self.save_tracking()?;
         }
 
@@ -1445,8 +1463,9 @@ impl SymlinkManager {
 
     /// Remove a specific symlink from tracking without affecting other symlinks.
     ///
-    /// This is a surgical operation that only updates the tracking data for a single file,
-    /// unlike `deactivate_profile` which removes all symlinks for a profile.
+    /// This is a surgical operation that only updates the tracking data for a
+    /// single file, unlike `deactivate_profile_with_restore`, which removes
+    /// every symlink (profile and common alike).
     ///
     /// # Arguments
     ///
@@ -1493,104 +1512,6 @@ impl SymlinkManager {
     // ============================================================================
     // Common File Methods - For files shared across all profiles
     // ============================================================================
-
-    /// Add a symlink for a common file (shared across all profiles).
-    ///
-    /// Common files are stored in the "common" folder at the repository root
-    /// and are symlinked regardless of which profile is active.
-    ///
-    /// # Arguments
-    ///
-    /// * `relative_path` - Path relative to home directory (e.g., ".gitconfig")
-    ///
-    /// # Returns
-    ///
-    /// The symlink operation result
-    pub fn add_common_symlink(&mut self, relative_path: &str) -> Result<SymlinkOperation> {
-        let common_path = self.repo_path.join("common");
-        let source = common_path.join(relative_path);
-        let home_dir = crate::utils::get_home_dir();
-        let target = home_dir.join(relative_path);
-
-        info!("Adding common symlink: {} -> {:?}", relative_path, source);
-
-        // Ensure common directory exists
-        if !common_path.exists() {
-            fs::create_dir_all(&common_path).context("Failed to create common directory")?;
-        }
-
-        // Create backup session if backups are enabled and not already created
-        if self.backup_enabled && self.backup_session.is_none() {
-            if let Some(ref backup_mgr) = self.backup_manager {
-                self.backup_session = Some(backup_mgr.create_backup_session()?);
-                debug!("Created backup session: {:?}", self.backup_session);
-            }
-        }
-
-        // Create the symlink
-        let operation = self.create_symlink(&source, &target, relative_path)?;
-
-        // Update tracking if successful
-        if matches!(operation.status, OperationStatus::Success) {
-            self.track(&operation);
-
-            self.save_tracking()?;
-            info!("Successfully added common symlink for {}", relative_path);
-        }
-
-        Ok(operation)
-    }
-
-    /// Remove a symlink for a common file and restore original if exists.
-    ///
-    /// # Arguments
-    ///
-    /// * `relative_path` - Path relative to home directory (e.g., ".gitconfig")
-    ///
-    /// # Returns
-    ///
-    /// The symlink operation result
-    pub fn remove_common_symlink(&mut self, relative_path: &str) -> Result<SymlinkOperation> {
-        let common_path = self.repo_path.join("common");
-        let source_path = common_path.join(relative_path);
-
-        info!("Removing common symlink: {}", relative_path);
-
-        // Find the tracked symlink
-        let symlink = self
-            .tracking
-            .symlinks
-            .iter()
-            .find(|s| s.source == source_path)
-            .cloned();
-
-        let operation = if let Some(tracked) = symlink {
-            self.remove_symlink_with_restore(&tracked)?
-        } else {
-            // Not tracked, but try to remove if it exists
-            let home_dir = crate::utils::get_home_dir();
-            let target = home_dir.join(relative_path);
-
-            if target.symlink_metadata().is_ok() {
-                fs::remove_file(&target)
-                    .with_context(|| format!("Failed to remove symlink: {target:?}"))?;
-            }
-
-            SymlinkOperation {
-                source: source_path.clone(),
-                target,
-                backup: None,
-                status: OperationStatus::Success,
-                timestamp: Utc::now(),
-            }
-        };
-
-        // Remove from tracking
-        self.tracking.symlinks.retain(|s| s.source != source_path);
-        self.save_tracking()?;
-
-        Ok(operation)
-    }
 
     /// Remove a common symlink from tracking only (without touching the actual symlink).
     ///
@@ -1946,14 +1867,76 @@ mod tests {
     }
 
     #[test]
+    fn test_tracking_without_version_field_loads_and_migrates() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path().join("dotstate");
+        let config_dir = temp_dir.path().join("config");
+        fs::create_dir_all(&repo_path).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        // A tracking file written before the version field existed (v0):
+        // no "version" key at all. The documented contract (versioned.rs)
+        // says such files load as v0 and migrate; without #[serde(default)]
+        // the parse fails outright and activation is dead until the user
+        // hand-edits the file.
+        fs::write(
+            config_dir.join("symlinks.json"),
+            r#"{"active_profile": "work", "symlinks": []}"#,
+        )
+        .unwrap();
+
+        let manager =
+            SymlinkManager::new_with_config_dir(repo_path, false, config_dir.clone()).unwrap();
+        assert_eq!(manager.tracking.version, CURRENT_VERSION);
+        assert_eq!(manager.tracking.active_profile, "work");
+
+        // The migration rewrote the file with the version field.
+        let on_disk = fs::read_to_string(config_dir.join("symlinks.json")).unwrap();
+        assert!(on_disk.contains("\"version\""), "{on_disk}");
+    }
+
+    #[test]
+    fn test_tracking_from_a_newer_version_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path().join("dotstate");
+        let config_dir = temp_dir.path().join("config");
+        fs::create_dir_all(&repo_path).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        // A file written by a newer DotState may carry fields this build does
+        // not know about. Loading it is harmless, but the next save would
+        // silently drop them — the manifest refuses exactly this; tracking
+        // must do the same (see profile_manifest.rs ensure_supported_version).
+        fs::write(
+            config_dir.join("symlinks.json"),
+            r#"{"version": 99, "active_profile": "work", "symlinks": []}"#,
+        )
+        .unwrap();
+
+        let err = match SymlinkManager::new_with_config_dir(repo_path, false, config_dir.clone()) {
+            Ok(_) => panic!("a newer-version tracking file must be refused"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("version 99") && msg.contains("newer"), "{msg}");
+
+        // The file is untouched: refusing means refusing, not rewriting.
+        let on_disk = fs::read_to_string(config_dir.join("symlinks.json")).unwrap();
+        assert!(on_disk.contains("99"), "{on_disk}");
+    }
+
+    #[test]
     fn test_obstacles_dangling_symlink_parent() {
         let (temp_dir, manager) = setup_test_env();
         let home = temp_dir.path();
         fs::create_dir_all(home.join(".ssh")).unwrap();
         std::os::unix::fs::symlink(home.join("gone"), home.join(".ssh/config.d")).unwrap();
 
-        let found = manager
-            .find_activation_obstacles_with_home(&resolved(".ssh/config.d/leonardo.conf"), home);
+        let found = manager.find_activation_obstacles_with_home(
+            &resolved(".ssh/config.d/leonardo.conf"),
+            home,
+            true,
+        );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].blocker, home.join(".ssh/config.d"));
         assert!(found[0].reason.contains("dangling"));
@@ -1968,8 +1951,11 @@ mod tests {
         fs::create_dir_all(home.join(".ssh")).unwrap();
         std::os::unix::fs::symlink(&repo_dir, home.join(".ssh/config.d")).unwrap();
 
-        let found = manager
-            .find_activation_obstacles_with_home(&resolved(".ssh/config.d/leonardo.conf"), home);
+        let found = manager.find_activation_obstacles_with_home(
+            &resolved(".ssh/config.d/leonardo.conf"),
+            home,
+            true,
+        );
         assert_eq!(found.len(), 1);
         assert!(found[0].reason.contains("point at itself"));
     }
@@ -1980,7 +1966,8 @@ mod tests {
         let home = temp_dir.path();
         fs::write(home.join(".config"), b"not a dir").unwrap();
 
-        let found = manager.find_activation_obstacles_with_home(&resolved(".config/a.toml"), home);
+        let found =
+            manager.find_activation_obstacles_with_home(&resolved(".config/a.toml"), home, true);
         assert_eq!(found.len(), 1);
         assert!(found[0].reason.contains("not a directory"));
     }
@@ -1999,11 +1986,75 @@ mod tests {
         for path in [".config/new/a.toml", ".missing/b", ".local/c", ".zshrc"] {
             assert!(
                 manager
-                    .find_activation_obstacles_with_home(&resolved(path), home)
+                    .find_activation_obstacles_with_home(&resolved(path), home, true)
                     .is_empty(),
                 "unexpected obstacle for {path}"
             );
         }
+    }
+
+    #[test]
+    fn test_deactivate_reports_failure_when_nothing_was_restored() {
+        let (temp_dir, mut manager) = setup_test_env();
+        let home = temp_dir.path();
+
+        // Profile folder with one file.
+        let profile_path = temp_dir.path().join("dotstate/test-profile");
+        fs::create_dir_all(&profile_path).unwrap();
+        fs::write(profile_path.join(".testrc"), b"test content").unwrap();
+
+        // Activate (backups off): link created and tracked, no backup made.
+        let resolved = vec![crate::utils::profile_manifest::ResolvedFile {
+            relative_path: ".testrc".to_string(),
+            source_profile: "test-profile".to_string(),
+        }];
+        manager
+            .activate_resolved_with_home("test-profile", &resolved, home)
+            .unwrap();
+
+        // The repo file is lost before deactivation: the symlink can be
+        // removed, but nothing can be put back in its place.
+        fs::remove_file(profile_path.join(".testrc")).unwrap();
+
+        let ops = manager
+            .deactivate_profile_with_restore("test-profile", true)
+            .unwrap();
+        assert_eq!(ops.len(), 1);
+        assert!(
+            matches!(ops[0].status, OperationStatus::Failed(_)),
+            "expected Failed when nothing was restored, got {:?}",
+            ops[0].status
+        );
+    }
+
+    #[test]
+    fn test_activation_refuses_a_tracked_ancestor_link_it_would_not_remove() {
+        let (temp_dir, mut manager) = setup_test_env();
+        let home = temp_dir.path();
+        let repo_dir = temp_dir.path().join("dotstate/p/.ssh/config.d");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(&repo_dir, home.join(".ssh/config.d")).unwrap();
+
+        // The ancestor link is tracked (stale tracking from an older manifest).
+        manager.tracking.symlinks.push(TrackedSymlink {
+            target: home.join(".ssh/config.d"),
+            source: repo_dir.clone(),
+            created_at: Utc::now(),
+            backup: None,
+        });
+
+        // A plain activation removes nothing before creating, so the tracked
+        // ancestor must be reported as an obstacle up front instead of
+        // failing part-way through the links.
+        let err = manager
+            .activate_resolved_with_home("p", &resolved(".ssh/config.d/leonardo.conf"), home)
+            .unwrap_err();
+        assert!(err.to_string().contains("would block"), "{err}");
+
+        // Nothing was changed: the ancestor link is still in place.
+        let meta = fs::symlink_metadata(home.join(".ssh/config.d")).unwrap();
+        assert!(meta.is_symlink());
     }
 
     // More tests would go here...
