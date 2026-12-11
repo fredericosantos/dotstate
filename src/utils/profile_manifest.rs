@@ -1020,7 +1020,7 @@ synced_files = [".zshrc"]
 "#;
         std::fs::write(ProfileManifest::manifest_path(repo_path), v0_manifest).unwrap();
 
-        // Load should auto-migrate to current version (v0 -> v1 -> v2)
+        // Load should auto-migrate to current version (v0 -> v1 -> v2 -> v3)
         let loaded = ProfileManifest::load(repo_path).unwrap();
         assert_eq!(loaded.version, CURRENT_VERSION);
         assert!(loaded.is_common_file(".gitconfig"));
