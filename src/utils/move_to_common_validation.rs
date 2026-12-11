@@ -192,10 +192,12 @@ pub fn validate_move_to_common(
     })
 }
 
-/// Compare file contents between two paths
+/// Compare the content of two paths.
 ///
-/// Returns true if files have identical content, false otherwise.
-/// Handles both regular files and directories (for directories, checks if they're identical).
+/// Returns true if they are identical: regular files are compared byte for
+/// byte; directories must have the same set of entry names and every pair of
+/// entries must match recursively. An entry that cannot be read counts as
+/// not identical.
 pub(crate) fn files_have_same_content(path1: &Path, path2: &Path) -> Result<bool> {
     let meta1 = fs::metadata(path1).context("Failed to read source file metadata")?;
     let meta2 = fs::metadata(path2).context("Failed to read target file metadata")?;
@@ -217,28 +219,37 @@ pub(crate) fn files_have_same_content(path1: &Path, path2: &Path) -> Result<bool
         return Ok(content1 == content2);
     }
 
-    // For directories, we'd need to recursively compare
-    // For now, we'll do a simple check: same number of entries and same structure
-    // This is a simplified check - in practice, we might want more thorough comparison
-    let entries1: HashSet<String> = fs::read_dir(path1)
-        .context("Failed to read source directory")?
-        .filter_map(std::result::Result::ok)
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-
-    let entries2: HashSet<String> = fs::read_dir(path2)
-        .context("Failed to read target directory")?
-        .filter_map(std::result::Result::ok)
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-
-    if entries1 != entries2 {
+    // For directories: the entry-name sets must match, then every pair of
+    // entries must match too. A directory we cannot read counts as different,
+    // never as identical.
+    let names1 = match entry_names(path1) {
+        Some(n) => n,
+        None => return Ok(false),
+    };
+    let names2 = match entry_names(path2) {
+        Some(n) => n,
+        None => return Ok(false),
+    };
+    if names1 != names2 {
         return Ok(false);
     }
 
-    // For directories, if structure matches, we'll consider them the same
-    // (full recursive comparison would be expensive and rarely needed)
+    for name in names1 {
+        if !files_have_same_content(&path1.join(&name), &path2.join(&name)).unwrap_or(false) {
+            return Ok(false);
+        }
+    }
     Ok(true)
+}
+
+/// The entry names of a directory, or `None` if it cannot be read.
+fn entry_names(path: &Path) -> Option<HashSet<String>> {
+    let dir = fs::read_dir(path).ok()?;
+    let mut names = HashSet::new();
+    for entry in dir.filter_map(std::result::Result::ok) {
+        names.insert(entry.file_name().to_string_lossy().to_string());
+    }
+    Some(names)
 }
 
 /// Check for path hierarchy conflicts
@@ -343,6 +354,30 @@ mod tests {
         fs::write(&file2, b"content two").unwrap();
 
         assert!(!files_have_same_content(&file1, &file2).unwrap());
+    }
+
+    #[test]
+    fn test_directories_compare_contents_not_just_entry_names() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("d1");
+        let dir2 = temp_dir.path().join("d2");
+        fs::create_dir_all(dir1.join("sub")).unwrap();
+        fs::create_dir_all(dir2.join("sub")).unwrap();
+        fs::write(dir1.join("a.txt"), b"same").unwrap();
+        fs::write(dir2.join("a.txt"), b"same").unwrap();
+        fs::write(dir1.join("sub/b.txt"), b"one").unwrap();
+        fs::write(dir2.join("sub/b.txt"), b"two").unwrap();
+
+        // Same entry names, different nested contents: not identical.
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
+
+        // Make the contents identical: now they are.
+        fs::write(dir2.join("sub/b.txt"), b"one").unwrap();
+        assert!(files_have_same_content(&dir1, &dir2).unwrap());
+
+        // An entry only one side has: different.
+        fs::create_dir(dir1.join("extra")).unwrap();
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
     }
 
     #[test]

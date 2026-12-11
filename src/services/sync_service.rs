@@ -649,8 +649,8 @@ impl SyncService {
             Err(_) => copy_content(content, &target)?,
         }
 
-        // ponytail: directories are compared by entry names only (shared
-        // helper); a full recursive compare if partial copies ever show up.
+        // The shared helper compares directories recursively, so a partially
+        // copied restore is detected here as well.
         let restored = target.symlink_metadata().is_ok_and(|m| !m.is_symlink())
             && crate::utils::move_to_common_validation::files_have_same_content(content, &target)?;
         if !restored {
@@ -907,7 +907,11 @@ impl SyncService {
     }
 
     /// Move a file from the active profile to common. See [`Self::move_file`].
-    pub fn move_to_common(config: &Config, relative_path: &str, backup_enabled: bool) -> Result<()> {
+    pub fn move_to_common(
+        config: &Config,
+        relative_path: &str,
+        backup_enabled: bool,
+    ) -> Result<()> {
         Self::move_to_common_with_cleanup(config, relative_path, &[], backup_enabled)
     }
 

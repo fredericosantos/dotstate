@@ -147,7 +147,8 @@ fn move_to_ancestor_relinks_without_switch() -> Result<()> {
     add(&env, &config, ".zshenv.d/50-rex.zsh", "macbook-pro")?;
 
     let from = SyncService::move_source(&config, ".zshenv.d/50-rex.zsh")?;
-    let change = SyncService::move_file(&config, ".zshenv.d/50-rex.zsh", &from, "macos", &[], false)?;
+    let change =
+        SyncService::move_file(&config, ".zshenv.d/50-rex.zsh", &from, "macos", &[], false)?;
 
     assert_eq!(change, HomeChange::Linked("macos".to_string()));
     env.assert_symlink_points_to(
@@ -439,7 +440,8 @@ fn add_and_move_refuse_a_folder_and_a_file_inside_it_in_different_layers() -> Re
     seed(&env, "linux", ".m", "folder-as-file")?;
     fs::create_dir_all(env.repo_path.join("macos/.m"))?;
     seed(&env, "macos", ".m/x.txt", "x")?;
-    let err = SyncService::move_file(&config, ".m/x.txt", "macos", "common", &[], false).unwrap_err();
+    let err =
+        SyncService::move_file(&config, ".m/x.txt", "macos", "common", &[], false).unwrap_err();
     assert!(
         err.to_string()
             .contains(".m/x.txt is inside the folder .m, which is tracked in profile 'linux'"),

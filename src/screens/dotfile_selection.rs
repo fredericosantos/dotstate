@@ -2173,8 +2173,7 @@ impl DotfileSelectionScreen {
             // Move from common to profile
             info!("Moving {} from common to profile", relative_path);
 
-            match SyncService::move_from_common(config, &relative_path, self.state.backup_enabled)
-            {
+            match SyncService::move_from_common(config, &relative_path, self.state.backup_enabled) {
                 Ok(()) => {
                     // Update state
                     self.state.dotfiles[file_index].is_common = false;
