@@ -3,9 +3,9 @@
 //! Spawns the real binary with every directory pointed at the test's temp dir
 //! (same isolation as `cli_files_layers.rs`).
 //!
-//! `add` and `remove` keep the active profile's custom-file list
-//! (`config.custom_files`, shown by the TUI file browser) in sync with the
-//! layers; `move` must do the same.
+//! `add` puts a custom file of the active profile into `config.custom_files`
+//! (shown by the TUI file browser); `remove` keeps the entry, because the list
+//! persists after unsync. `move` follows both: moving in adds, moving out keeps.
 
 mod common;
 
@@ -53,7 +53,7 @@ fn run(env: &TestEnv, args: &[&str]) -> (bool, String) {
 /// "mytool-config" is not a default dotfile path, so the service treats it as
 /// a custom file (`SyncService::is_custom_file`).
 #[test]
-fn move_keeps_custom_files_in_sync_with_the_active_profile() -> Result<()> {
+fn move_into_the_active_profile_adds_the_custom_file_and_moving_out_keeps_it() -> Result<()> {
     let env = env()?;
     let file = "mytool-config";
     std::fs::write(env.home_path(file), "cfg")?;
@@ -75,12 +75,12 @@ fn move_keeps_custom_files_in_sync_with_the_active_profile() -> Result<()> {
         "moving into the active profile must add the custom file"
     );
 
-    // Moved back out: it leaves the custom-file list again.
+    // Moved back out: the entry stays, the same way `remove` keeps it.
     let (ok, out) = run(&env, &["move", file, "--to", "macos", "--yes"]);
     assert!(ok, "{out}");
     assert!(
-        !env.load_config()?.custom_files.contains(&file.to_string()),
-        "moving out of the active profile must remove the custom file"
+        env.load_config()?.custom_files.contains(&file.to_string()),
+        "moving out of the active profile keeps the custom file, like remove"
     );
     Ok(())
 }

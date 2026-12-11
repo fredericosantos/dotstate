@@ -8,7 +8,7 @@ const features = [
     { i: '◐', t: 'Profiles', d: 'Separate sets of files for work, personal, servers, or any context you care about.' },
     { i: '⧉', t: 'Inheritance', d: "A child profile extends a parent and only overrides what's different. Changes flow down." },
     { i: '▦', t: 'Packages', d: 'Track CLI tools per profile. Works with brew, cargo, npm, pip, or any custom script.' },
-    { i: '◯', t: 'Safe by design', d: 'Automatic backups before every operation. No shell injection. Validated paths.' },
+    { i: '◯', t: 'Safe by design', d: 'Automatic backups before every operation. Validated paths. Managed-package commands run directly, without a shell.' },
 ];
 
 const steps = [
@@ -25,6 +25,7 @@ const cliGroups = [
             ['dotstate', 'Open the interactive TUI'],
             ['dotstate list', 'List every synced file in the active profile'],
             ['dotstate add ~/.myconfig', 'Adopt a file into the active profile'],
+            ['dotstate move .zshrc --to common', 'Move a file between profiles and the common list'],
             ['dotstate activate', 'Re-create symlinks (useful after cloning on a new machine)'],
             ['dotstate deactivate', 'Restore original files and remove symlinks'],
         ],
@@ -83,7 +84,7 @@ const cliGroups = [
                 <h2>Quiet, <span class="moss">by design.</span></h2>
             </div>
             <p>
-                A restrained TUI with mouse support, keyboard shortcuts, and eleven themes — from this soft light palette
+                A restrained TUI with mouse support, keyboard shortcuts, and twelve themes — from this soft light palette
                 to Tokyo Night, Gruvbox, and Catppuccin.
             </p>
         </div>
@@ -142,7 +143,8 @@ const cliGroups = [
             </div>
             <div>
                 <p>
-                    Everything the interactive TUI can do, dotstate can do as a script. Good for CI, bootstrapping a new
+                    Most of what the interactive TUI does — files, sync, packages, switching profiles — dotstate can do
+                    as a script. Good for CI, bootstrapping a new
                     machine, or staying on the home row.
                 </p>
                 <a class="linen-deep" href="/profiles">Learn about profiles &amp; inheritance →</a>

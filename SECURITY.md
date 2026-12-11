@@ -31,7 +31,7 @@ We aim to:
 ### Security Best Practices
 
 DotState follows these security practices:
-- No shell injection vulnerabilities (direct command execution)
+- Managed-package commands run directly, without a shell; custom package commands are user-provided and run through `sh -c`, so the manifest must be trusted
 - Path validation to prevent dangerous operations
 - Secure token storage
 - Automatic backups before destructive operations

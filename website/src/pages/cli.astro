@@ -5,12 +5,13 @@ import DocsLayout from '../layouts/DocsLayout.astro';
 <DocsLayout
     page="cli"
     title="dotstate — CLI reference"
-    description="Every dotstate command, with its flags and examples."
+    description="dotstate commands, with their flags and examples."
 >
     <div class="breadcrumbs reveal"><a href="/">dotstate</a> / docs / reference / <span>cli</span></div>
     <h1 class="reveal">The <span class="moss">command</span> line, <br /><span class="quiet">in one place.</span></h1>
     <p class="lede reveal">
-        Everything the interactive TUI does, <code>dotstate</code> can do as a script. Good for CI,
+        Most of what the interactive TUI does — files, sync, packages, switching profiles — <code>dotstate</code> can do
+        as a script. Creating and deleting profiles and changing settings stay in the TUI. Good for CI,
         bootstrapping machines, or staying on the home row.
     </p>
 
@@ -28,11 +29,15 @@ import DocsLayout from '../layouts/DocsLayout.astro';
             </div>
             <div class="row">
                 <code>dotstate add &lt;path&gt;</code>
-                <div class="desc">Adopt a file. Moves it into the repo and creates a symlink in its place. Example: <code>dotstate add ~/.zshrc</code>.<span class="flag"><code>--common</code> add as a common file shared across all profiles &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
+                <div class="desc">Adopt a file. Moves it into the repo and creates a symlink in its place. Example: <code>dotstate add ~/.zshrc</code>.<span class="flag"><code>-p, --profile</code> target profile, active or not &nbsp; <code>--common</code> add as a common file shared across all profiles &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
             </div>
             <div class="row">
                 <code>dotstate remove &lt;path&gt;</code>
-                <div class="desc">Remove a file from sync. Restores the original and removes the symlink.<span class="flag"><code>--common</code> remove from common files &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
+                <div class="desc">Remove a file from sync. Restores the original and removes the symlink.<span class="flag"><code>-p, --profile</code> target profile, active or not &nbsp; <code>--common</code> remove from common files &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
+            </div>
+            <div class="row">
+                <code>dotstate move &lt;path&gt; --to &lt;profile|common&gt;</code>
+                <div class="desc">Move a file between profiles and the common list, keeping its content. Example: <code>dotstate move .zshrc --to common</code>.<span class="flag"><code>--to</code> destination: a profile name or <code>common</code> &nbsp; <code>--from</code> source layer, needed only when the file is in more than one layer and the active profile does not use one of them &nbsp; <code>--dedupe-siblings</code> also remove identical copies in profiles that would inherit the destination &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
             </div>
             <div class="row">
                 <code>dotstate activate</code>
@@ -63,6 +68,7 @@ import DocsLayout from '../layouts/DocsLayout.astro';
             </div>
         </div>
     </div>
+    <p class="reveal">Creating, renaming, and deleting profiles happens in the TUI's <strong>Manage Profiles</strong> screen — the CLI only inspects and switches.</p>
 
     <h2 class="reveal">Sync</h2>
     <div class="cmdlist reveal">
@@ -86,26 +92,26 @@ import DocsLayout from '../layouts/DocsLayout.astro';
     <h2 class="reveal">Packages</h2>
     <div class="cmdlist reveal">
         <div class="grp">
-            <h4>Per-profile packages</h4>
+            <h4>Per-profile and common packages</h4>
             <div class="row">
                 <code>dotstate packages list</code>
-                <div class="desc">List packages for a profile with installation status.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>-v, --verbose</code> detailed info</span></div>
+                <div class="desc">List packages for a profile with installation status.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> list the packages shared across all profiles &nbsp; <code>-v, --verbose</code> detailed info</span></div>
             </div>
             <div class="row">
                 <code>dotstate packages add</code>
-                <div class="desc">Add a package to a profile. Interactive, or via flags. Example: <code>dotstate packages add -n ripgrep -m brew -b rg</code>.<span class="flag"><code>-n, --name</code> package name &nbsp; <code>-m, --manager</code> package manager &nbsp; <code>-b, --binary</code> binary name</span></div>
+                <div class="desc">Add a package to a profile. Interactive, or via flags. Example: <code>dotstate packages add -n ripgrep -m brew -b rg</code>.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> add to the list shared across all profiles &nbsp; <code>-n, --name</code> package name &nbsp; <code>-m, --manager</code> package manager &nbsp; <code>-b, --binary</code> binary name</span></div>
             </div>
             <div class="row">
                 <code>dotstate packages remove</code>
-                <div class="desc">Remove a package from a profile.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
+                <div class="desc">Remove a package from a profile.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> remove from the list shared across all profiles &nbsp; <code>-y, --yes</code> skip confirmation</span></div>
             </div>
             <div class="row">
                 <code>dotstate packages check</code>
-                <div class="desc">Check installation status of all tracked packages.<span class="flag"><code>-p, --profile</code> target profile</span></div>
+                <div class="desc">Check installation status of all tracked packages.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> check the list shared across all profiles</span></div>
             </div>
             <div class="row">
                 <code>dotstate packages install</code>
-                <div class="desc">Install all missing packages for a profile.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>-v, --verbose</code> show install output</span></div>
+                <div class="desc">Install all missing packages for a profile.<span class="flag"><code>-p, --profile</code> target profile &nbsp; <code>--common</code> install missing packages from the list shared across all profiles &nbsp; <code>-v, --verbose</code> show install output</span></div>
             </div>
         </div>
     </div>
@@ -150,9 +156,8 @@ import DocsLayout from '../layouts/DocsLayout.astro';
         <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
         <tbody>
             <tr><td><code>0</code></td><td>Success.</td></tr>
-            <tr><td><code>1</code></td><td>General error (invalid arguments, missing file, etc).</td></tr>
-            <tr><td><code>2</code></td><td>Configuration or repository error.</td></tr>
-            <tr><td><code>3</code></td><td>Network or git remote error.</td></tr>
+            <tr><td><code>1</code></td><td>Runtime error — configuration, repository, or file problems (e.g. "Repository not configured").</td></tr>
+            <tr><td><code>2</code></td><td>Invalid arguments — an unknown command or flag, or a missing value (clap usage error).</td></tr>
         </tbody>
     </table>
 
