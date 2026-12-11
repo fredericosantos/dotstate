@@ -465,7 +465,7 @@ DotState supports customizable keyboard shortcuts with preset keymaps (Standard,
 
 - **Standard**: Arrow keys (↑↓), Enter, Esc, standard navigation
 - **Vim**: Vim-style navigation (hjkl for movement, q to quit, etc.)
-- **Emacs**: Emacs-style navigation (Ctrl+N/P for up/down, Ctrl+G to quit, etc.)
+- **Emacs**: Emacs-style navigation (Ctrl+N/P for up/down, Ctrl+G to cancel, q or Ctrl+C to quit, etc.)
 
 **Changing the Preset:**
 
