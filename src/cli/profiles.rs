@@ -203,17 +203,10 @@ pub fn cmd_activate() -> Result<()> {
 
     let icons = Icons::from_config(&config);
 
-    // Check if already activated
-    if config.profile_activated {
-        println!(
-            "{} Profile '{}' is already activated.",
-            icons.info(),
-            config.active_profile
-        );
-        println!("   No action needed. Use 'dotstate deactivate' to restore original files.");
-        return Ok(());
-    }
-
+    // Do not trust the `profile_activated` flag alone: it can be stale (a
+    // machine cloned with the repo but without the links, or a crashed run).
+    // Activation is idempotent — links that are already correct come back as
+    // Skipped — so always verify the links on disk and recreate missing ones.
     // Get active profile info from manifest
     let active_profile_name = config.active_profile.clone();
     let manifest = crate::utils::ProfileManifest::load_or_backfill(&config.repo_path)
