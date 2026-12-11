@@ -718,8 +718,10 @@ repo_path = "{}"
 
         // ...and so does the value persisted for a fresh config.
         let fresh_path = temp_dir.path().join("fresh.toml");
-        let mut fresh = Config::default();
-        fresh.repo_path = repo_path;
+        let fresh = Config {
+            repo_path,
+            ..Default::default()
+        };
         fresh.save(&fresh_path).unwrap();
         let reloaded = Config::load_or_create(&fresh_path).unwrap();
         assert!(

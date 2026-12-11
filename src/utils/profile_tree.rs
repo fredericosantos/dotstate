@@ -125,7 +125,6 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
         is_last: bool,
         depth: usize,
         children: &HashMap<usize, Vec<usize>>,
-        broken: &[bool],
         seen: &mut HashSet<usize>,
         rows: &mut Vec<TreeRow>,
     ) {
@@ -135,7 +134,8 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
         rows.push(TreeRow {
             index: node,
             depth,
-            broken_inheritance: broken[node],
+            // Stamped by the post-pass below from the precomputed `broken`.
+            broken_inheritance: false,
             guides: guides.to_vec(),
             is_last,
         });
@@ -154,7 +154,6 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
                 n + 1 == kids.len(),
                 depth + 1,
                 children,
-                broken,
                 seen,
                 rows,
             );
@@ -162,20 +161,15 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
     }
 
     for (n, root) in roots.iter().enumerate() {
-        walk(
-            *root,
-            &[],
-            n + 1 == roots.len(),
-            0,
-            &children,
-            &broken,
-            &mut seen,
-            &mut rows,
-        );
+        walk(*root, &[], n + 1 == roots.len(), 0, &children, &mut seen, &mut rows);
     }
     // Profiles that only appear in an inheritance cycle are never reached from a root.
     for i in 0..profiles.len() {
-        walk(i, &[], true, 0, &children, &broken, &mut seen, &mut rows);
+        walk(i, &[], true, 0, &children, &mut seen, &mut rows);
+    }
+    // Stamp the precomputed broken-inheritance flags onto the rows.
+    for row in &mut rows {
+        row.broken_inheritance = broken[row.index];
     }
     rows
 }
@@ -398,7 +392,7 @@ mod tests {
             .filter(|r| r.broken_inheritance)
             .map(|r| profiles[r.index].name.as_str())
             .collect();
-        flagged.sort();
+        flagged.sort_unstable();
         assert_eq!(flagged, vec!["orphan", "self", "x", "y"]);
     }
 

@@ -958,7 +958,7 @@ mod tests {
 
         let manifest = ProfileManifest::backfill_from_repo(repo_path).unwrap();
         let mut names: Vec<&str> = manifest.profiles.iter().map(|p| p.name.as_str()).collect();
-        names.sort();
+        names.sort_unstable();
         assert_eq!(
             names,
             vec!["valid_profile"],
