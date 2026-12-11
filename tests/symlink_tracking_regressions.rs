@@ -287,3 +287,49 @@ fn ensuring_adopted_links_records_the_active_profile() -> Result<()> {
     env.assert_symlink_points_to(".gitconfig", &env.profile_file_path("p", ".gitconfig"));
     Ok(())
 }
+
+// ============================================================================
+// Finding 7: doctor --fix re-activation must honour config.backup_enabled
+// ============================================================================
+
+#[test]
+fn doctor_fix_reactivation_backs_up_when_backups_are_enabled() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("p")
+        .with_synced_file("p", ".zshrc", "repo content")
+        .with_home_file(".zshrc", "user original")
+        .with_env_override()
+        .build()?;
+
+    let config = dotstate::config::Config {
+        repo_mode: dotstate::config::RepoMode::Local,
+        repo_path: env.repo_path.clone(),
+        active_profile: "p".to_string(),
+        // Config claims activation; tracking is empty, so doctor proposes
+        // the "Re-activate profile" fix.
+        profile_activated: true,
+        backup_enabled: true,
+        ..dotstate::config::Config::default()
+    };
+    let mut doctor = dotstate::utils::doctor::Doctor::new(
+        config,
+        dotstate::utils::doctor::DoctorOptions {
+            fix_mode: true,
+            verbose: false,
+            json_output: true,
+        },
+    );
+    doctor.run_diagnostics()?;
+
+    // The re-activation replaced the real file at home: the original must
+    // have been copied into a backup session first.
+    let sessions: Vec<_> = fs::read_dir(&env.backup_dir)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert!(
+        !sessions.is_empty(),
+        "doctor --fix re-activated without backing up the file it replaced"
+    );
+    let backup = fs::read_to_string(sessions[0].path().join(".zshrc"))?;
+    assert_eq!(backup, "user original");
+    Ok(())
+}

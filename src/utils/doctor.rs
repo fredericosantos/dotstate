@@ -1760,10 +1760,13 @@ impl Doctor {
                 if self.config.active_profile.is_empty() {
                     Ok(false)
                 } else {
+                    // Honour the configured backup setting: every other
+                    // activation caller passes it, and a literal false here
+                    // replaces real files without backing them up.
                     ProfileService::activate_profile(
                         &self.config.repo_path,
                         &self.config.active_profile,
-                        false,
+                        self.config.backup_enabled,
                     )?;
                     Ok(true)
                 }
