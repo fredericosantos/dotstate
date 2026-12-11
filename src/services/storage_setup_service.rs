@@ -90,7 +90,6 @@ impl StorageSetupService {
 
         // Clone data needed for the async task
         let repo_path = config.repo_path.clone();
-        let default_branch = config.default_branch.clone();
         let active_profile = config.active_profile.clone();
         // The setup must honour the same credential-embedding setting as
         // the rest of the app (clone origin, push/pull auth).
@@ -102,7 +101,6 @@ impl StorageSetupService {
                 step,
                 setup_data_clone,
                 repo_path,
-                default_branch,
                 active_profile,
                 embed_credentials,
             )
@@ -118,7 +116,6 @@ impl StorageSetupService {
         step: GitHubSetupStep,
         setup_data: GitHubSetupData,
         repo_path: PathBuf,
-        default_branch: String,
         active_profile: String,
         embed_credentials: bool,
     ) -> Result<StepResult> {
@@ -134,7 +131,6 @@ impl StorageSetupService {
                 Self::handle_initializing_repo(
                     setup_data,
                     &repo_path,
-                    &default_branch,
                     &active_profile,
                     embed_credentials,
                 )
@@ -332,7 +328,6 @@ impl StorageSetupService {
     async fn handle_initializing_repo(
         mut setup_data: GitHubSetupData,
         repo_path: &Path,
-        default_branch: &str,
         active_profile: &str,
         embed_credentials: bool,
     ) -> Result<StepResult> {
@@ -350,7 +345,6 @@ impl StorageSetupService {
         let token = setup_data.token.clone();
         let repo_name = setup_data.repo_name.clone();
         let repo_path_clone = repo_path.to_path_buf();
-        let default_branch_clone = default_branch.to_string();
         let active_profile_clone = active_profile.to_string();
 
         // Capture before the blocking call: only a directory that did not
@@ -369,7 +363,6 @@ impl StorageSetupService {
                 &username,
                 &repo_name,
                 &token,
-                &default_branch_clone,
                 &active_profile_clone,
                 embed_credentials,
             )
@@ -405,7 +398,6 @@ impl StorageSetupService {
         username: &str,
         repo_name: &str,
         token: &str,
-        default_branch: &str,
         active_profile: &str,
         embed_credentials: bool,
     ) -> Result<String> {
@@ -444,9 +436,11 @@ impl StorageSetupService {
 
         git_mgr.commit_all("Initial commit")?;
 
+        // commit_all creates the first commit on `main`; the fallback only
+        // matters in a broken repo where the branch is unreadable.
         let current_branch = git_mgr
             .get_current_branch()
-            .unwrap_or_else(|| default_branch.to_string());
+            .unwrap_or_else(|| "main".to_string());
 
         // Before pushing, integrate any remote commits. A brand-new remote
         // has no branch yet (expected); anything else must not be pushed

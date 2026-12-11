@@ -46,9 +46,11 @@ pub fn execute(message: Option<String>) -> Result<()> {
         );
     }
 
+    // The storage repo is always on `main`; the fallback only matters in a
+    // broken repo where the branch is unreadable.
     let branch = git_mgr
         .get_current_branch()
-        .unwrap_or_else(|| config.default_branch.clone());
+        .unwrap_or_else(|| "main".to_string());
 
     // Get token based on repo mode (None for Local mode)
     let token_string = match config.repo_mode {

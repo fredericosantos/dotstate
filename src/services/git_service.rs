@@ -88,9 +88,13 @@ impl GitService {
 
         // 2. Fetch and check ahead/behind (if repo has a remote)
         // For GitHub mode, require token. For Local mode, try without token (SSH or public repo).
+        // The storage repo is always on `main`: commit_all creates the first
+        // commit there and ensure_main_branch renames master -> main. The
+        // branch is only unreadable in a broken repo, where `main` is the
+        // only sensible guess.
         let branch = git_mgr
             .get_current_branch()
-            .unwrap_or_else(|| config.default_branch.clone());
+            .unwrap_or_else(|| "main".to_string());
 
         // Check if repo has a remote configured
         let has_remote = git_mgr.has_remote("origin");
@@ -248,9 +252,13 @@ impl GitService {
             };
         }
 
+        // The storage repo is always on `main`: commit_all creates the first
+        // commit there and ensure_main_branch renames master -> main. The
+        // branch is only unreadable in a broken repo, where `main` is the
+        // only sensible guess.
         let branch = git_mgr
             .get_current_branch()
-            .unwrap_or_else(|| config.default_branch.clone());
+            .unwrap_or_else(|| "main".to_string());
 
         // Get token based on repo mode
         let token_string = match config.repo_mode {
