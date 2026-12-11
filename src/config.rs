@@ -84,10 +84,15 @@ pub struct Config {
     /// Update check configuration
     #[serde(default)]
     pub updates: UpdateConfig,
-    /// Color theme: "dark", "light", or "nocolor" (default: dark)
+    /// Color theme (default: "dark"). Any value `ThemeType::from_str` accepts;
+    /// see `ThemeType::all()` / `ThemeType::to_config_string` for the full list
+    /// (dark, light, midnight, solarized-dark/light, gruvbox-dark/light,
+    /// catppuccin-mocha/latte, tokyonight-dark/light, nocolor).
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// Icon set: "nerd", "unicode", or "ascii" (default: auto-detect)
+    /// Icon set (default: "auto" = auto-detect). "auto", "nerd" (aliases
+    /// "nerdfont"/"nerdfonts"), "unicode", "emoji", or "ascii" (alias "plain");
+    /// see `Config::get_icon_set`.
     #[serde(default = "default_icon_set")]
     pub icon_set: String,
     /// Keymap configuration (preset and overrides)
