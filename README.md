@@ -19,7 +19,7 @@ Managing dotfiles can be a pain. You want your `.zshrc`, `.vimrc`, and other con
 **DotState solves this by being:**
 
 - 🦀 **Built with Rust** - Fast, memory-safe, and reliable
-- 🔒 **Secure by design** - No shell injection vulnerabilities, safe file operations
+- 🔒 **Secure by design** - Safe file operations; managed-package commands run without a shell
 - 🎨 **Beautiful TUI** - Intuitive interface that doesn't require learning Git
 - ⚡ **Lightning fast** - Non-blocking operations, instant feedback
 - 🛡️ **Safe** - Automatic backups before any file operations
@@ -77,7 +77,7 @@ Managing dotfiles can be a pain. You want your `.zshrc`, `.vimrc`, and other con
 
 ### 🔒 Security
 
-- **No Shell Injection**: Direct command execution, no shell interpretation
+- **No Shell Injection (managed packages)**: Managed-package commands run directly, without a shell. Custom packages run your own command through `sh -c`, so register only custom packages whose commands you trust
 - **Safe File Operations**: Validates paths, prevents dangerous operations
 - **Secure GitHub Integration**: Token-based authentication
 - **Backup System**: Automatic backups before any destructive operation
@@ -465,7 +465,7 @@ DotState supports customizable keyboard shortcuts with preset keymaps (Standard,
 
 - **Standard**: Arrow keys (↑↓), Enter, Esc, standard navigation
 - **Vim**: Vim-style navigation (hjkl for movement, q to quit, etc.)
-- **Emacs**: Emacs-style navigation (Ctrl+N/P for up/down, Ctrl+G to quit, etc.)
+- **Emacs**: Emacs-style navigation (Ctrl+N/P for up/down, Ctrl+G to cancel, q or Ctrl+C to quit, etc.)
 
 **Changing the Preset:**
 
@@ -507,7 +507,7 @@ action = "help"
 - **Navigation**: `move_up`, `move_down`, `move_left`, `move_right`, `page_up`, `page_down`, `go_to_top`, `go_to_end`, `home`, `end`
 - **Selection**: `confirm`, `cancel`, `toggle_select`, `select_all`, `deselect_all`
 - **Global**: `quit`, `help`
-- **Actions**: `delete`, `edit`, `create`, `search`, `refresh`, `sync`, `check_status`, `install`
+- **Actions**: `delete`, `edit`, `create`, `create_common`, `import`, `move`, `search`, `refresh`, `sync`, `check_status`, `install`
 - **Text editing**: `backspace`, `delete_char`
 - **Navigation**: `next_tab`, `prev_tab`
 - **Scroll**: `scroll_up`, `scroll_down`
@@ -534,7 +534,7 @@ See `examples/keymap_override_example.toml` for a complete example configuration
 
 ## Security Considerations
 
-- **No Shell Injection**: All commands use direct execution, not shell interpretation
+- **Shell Handling**: Managed-package commands run directly, without a shell. Custom package commands are user-provided and run through `sh -c` — treat your manifest as trusted code
 - **Path Validation**: Dangerous paths (like home directory root) are blocked
 - **Git Repository Detection**: Prevents nested Git repositories
 - **Backup System**: Automatic backups before any file operation

@@ -159,6 +159,7 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!("Options:");
             println!("  -p, --profile <NAME>  Target profile (defaults to active profile)");
             println!("  -v, --verbose         Show detailed package information");
+            println!("      --common          List common packages (shared across all profiles)");
         }
         Some("add") => {
             println!("Usage: dotstate packages add [OPTIONS]");
@@ -178,6 +179,9 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!(
                 "      --existence-check <CMD>  Command to check if package exists (optional)"
             );
+            println!(
+                "      --common              Add to common packages (shared across all profiles)"
+            );
             println!();
             println!("Examples:");
             println!("  dotstate packages add -n ripgrep -m brew -b rg");
@@ -192,6 +196,9 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!("Options:");
             println!("  -p, --profile <NAME>  Target profile (defaults to active profile)");
             println!("  -y, --yes             Skip confirmation prompt");
+            println!(
+                "      --common          Remove from common packages (shared across all profiles)"
+            );
             println!();
             println!("Examples:");
             println!("  dotstate packages remove ripgrep");
@@ -205,6 +212,7 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!();
             println!("Options:");
             println!("  -p, --profile <NAME>  Target profile (defaults to active profile)");
+            println!("      --common          Check common packages (shared across all profiles)");
         }
         Some("install") => {
             println!("Usage: dotstate packages install [OPTIONS]");
@@ -214,6 +222,7 @@ fn cmd_help(command: Option<String>) -> Result<()> {
             println!("Options:");
             println!("  -p, --profile <NAME>  Target profile (defaults to active profile)");
             println!("  -v, --verbose         Show package manager output");
+            println!("      --common          Install missing common packages (shared across all profiles)");
         }
         Some(cmd) => {
             eprintln!("Unknown command: {cmd}");
@@ -483,6 +492,9 @@ fn cmd_add(
 
     // For non-custom, get package_name (defaults to binary)
     let pkg_name = if is_custom {
+        if package_name.is_some() {
+            print_warning("--package-name has no effect for the custom manager; ignoring it");
+        }
         String::new()
     } else {
         match package_name {
@@ -608,6 +620,9 @@ fn cmd_add_common(
     };
 
     let pkg_name = if is_custom {
+        if package_name.is_some() {
+            print_warning("--package-name has no effect for the custom manager; ignoring it");
+        }
         String::new()
     } else {
         match package_name {
@@ -818,7 +833,7 @@ fn cmd_check(profile: Option<String>, common: bool) -> Result<()> {
             "Cannot check installation status for non-active profile '{profile_name}'"
         ));
         println!("   Packages may be for a different system. Use 'list' to view packages.");
-        return Ok(());
+        std::process::exit(1);
     }
 
     let packages = PackageService::get_resolved_packages(&ctx.config.repo_path, &profile_name)?;
@@ -929,7 +944,7 @@ fn cmd_install(profile: Option<String>, verbose: bool, common: bool) -> Result<(
             "Cannot install packages for non-active profile '{profile_name}'"
         ));
         println!("   Switch to this profile first or install manually on the target system.");
-        return Ok(());
+        std::process::exit(1);
     }
 
     let packages = PackageService::get_resolved_packages(&ctx.config.repo_path, &profile_name)?;

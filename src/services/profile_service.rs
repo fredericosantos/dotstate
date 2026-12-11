@@ -13,11 +13,16 @@ use tracing::{error, info, warn};
 /// Result of a profile switch operation.
 #[derive(Debug)]
 pub struct ProfileSwitchResult {
-    /// Number of tracked symlinks removed on switch: the old profile's links
-    /// and the common links (a switch deactivates ALL tracked symlinks).
+    /// Number of tracked symlinks really removed on switch: the old profile's
+    /// links and the common links (a switch deactivates ALL tracked symlinks).
+    /// Skipped operations are not counted.
     pub removed_count: usize,
-    /// Number of symlinks created for new profile.
+    /// Number of symlinks really created for the new profile.
     pub created_count: usize,
+    /// Number of symlink operations left untouched because the link was
+    /// already in the right state (already gone, not ours, or already
+    /// pointing correctly). Not counted as removed or created.
+    pub skipped_count: usize,
     /// Packages that need to be checked for the new profile.
     pub packages: Vec<Package>,
 }
@@ -269,6 +274,7 @@ impl ProfileService {
             return Ok(ProfileSwitchResult {
                 removed_count: 0,
                 created_count: 0,
+                skipped_count: 0,
                 packages,
             });
         }
@@ -344,15 +350,32 @@ impl ProfileService {
             "Switched from '{}' to '{}'",
             old_profile_name, target_profile_name
         );
+
+        // Count only real changes: Skipped operations (link already gone, not
+        // ours, or already pointing correctly) changed nothing and must not
+        // inflate the removed/created totals.
+        let removed_count = removed
+            .iter()
+            .filter(|op| matches!(op.status, OperationStatus::Success))
+            .count();
+        let created_count = created
+            .iter()
+            .filter(|op| matches!(op.status, OperationStatus::Success))
+            .count();
+        let skipped_count = removed
+            .iter()
+            .chain(created.iter())
+            .filter(|op| matches!(op.status, OperationStatus::Skipped(_)))
+            .count();
+
         info!(
-            "Removed {} symlinks, created {} symlinks",
-            removed.len(),
-            created.len()
+            "Removed {removed_count} symlinks, created {created_count} symlinks ({skipped_count} skipped)"
         );
 
         Ok(ProfileSwitchResult {
-            removed_count: removed.len(),
-            created_count: created.len(),
+            removed_count,
+            created_count,
+            skipped_count,
             packages: resolved_packages,
         })
     }

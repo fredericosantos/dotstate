@@ -1,6 +1,6 @@
 //! Upgrade command for checking and installing updates.
 
-use crate::version_check::{check_for_updates_now, current_version, UpdateInfo};
+use crate::version_check::{check_for_updates_with_result, current_version, UpdateInfo};
 use anyhow::{Context, Result};
 use std::io::{self, Write};
 
@@ -10,7 +10,19 @@ pub fn execute(check_only: bool) -> Result<()> {
     println!("   Current version: {}", current_version());
     println!();
 
-    match check_for_updates_now() {
+    // check_for_updates_with_result distinguishes "no update" from "the check
+    // itself failed" (network error); reporting the latter as "latest version"
+    // would be a false positive.
+    let update_info = match check_for_updates_with_result() {
+        Ok(update) => update,
+        Err(e) => {
+            eprintln!("❌ Update check failed: {e}");
+            eprintln!("   Your version could not be verified. Try again later.");
+            std::process::exit(1);
+        }
+    };
+
+    match update_info {
         Some(update_info) => {
             println!(
                 "🎉 New version available: {} (current: {})",

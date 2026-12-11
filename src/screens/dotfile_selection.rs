@@ -923,7 +923,14 @@ impl DotfileSelectionScreen {
             .iter()
             .filter(|d| d.inherited_from.is_some())
             .count();
-        let profile_count = self.state.dotfiles.len() - common_count - inherited_count;
+        // saturating: the scan marks a file with its winning layer only, so
+        // the flags are disjoint; this only guards against a stale state.
+        let profile_count = self
+            .state
+            .dotfiles
+            .len()
+            .saturating_sub(common_count)
+            .saturating_sub(inherited_count);
 
         #[allow(unused)] // list_idx is unused but is needed if we want to show tree structure
         let items: Vec<ListItem> = display_items
@@ -1162,13 +1169,13 @@ impl DotfileSelectionScreen {
                 _ => None,
             });
 
-        let move_text = selected_dotfile.map_or("Move", |dotfile| {
-            if dotfile.is_common {
-                "Move to Profile"
-            } else {
-                "Move to Common"
-            }
-        });
+        // The Move entry, omitted for inherited files (Move is refused there).
+        let move_part = match selected_dotfile {
+            None => format!(" | {}: Move", k(crate::keymap::Action::Move)),
+            Some(dotfile) => move_footer_label(dotfile)
+                .map(|label| format!(" | {}: {label}", k(crate::keymap::Action::Move)))
+                .unwrap_or_default(),
+        };
 
         let is_custom_selected =
             selected_dotfile.is_some_and(|dotfile| dotfile.is_custom && !dotfile.synced);
@@ -1180,11 +1187,9 @@ impl DotfileSelectionScreen {
         };
 
         let footer_text = format!(
-            "Tab: Focus | {}: Navigate | Space/{}: Toggle | {}: {} | {}: Add Custom | {}: Backup ({}){} | {}: Back",
+            "Tab: Focus | {}: Navigate | Space/{}: Toggle{move_part} | {}: Add Custom | {}: Backup ({}){} | {}: Back",
              config.keymap.navigation_display(),
              k(crate::keymap::Action::Confirm),
-             k(crate::keymap::Action::Move),
-             move_text,
              k(crate::keymap::Action::Create),
              k(crate::keymap::Action::ToggleBackup),
              backup_status,
@@ -1258,28 +1263,10 @@ impl DotfileSelectionScreen {
                             }
 
                             // Get profiles to cleanup from validation
-                            // Include both auto-resolvable (same content) AND forced (different content) profiles
-                            let profiles_to_cleanup = self
-                                .state
-                                .move_validation
-                                .as_ref()
-                                .map(|v| {
-                                    let mut profiles = v.profiles_to_cleanup.clone();
-                                    // When user confirms/forces, also include profiles with different content
-                                    for conflict in &v.conflicts {
-                                        if let crate::utils::MoveToCommonConflict::DifferentContentInProfile {
-                                            profile_name,
-                                            ..
-                                        } = conflict
-                                        {
-                                            if !profiles.contains(profile_name) {
-                                                profiles.push(profile_name.clone());
-                                            }
-                                        }
-                                    }
-                                    profiles
-                                })
-                                .unwrap_or_default();
+                            // Include both auto-resolvable (same content) AND forced
+                            // (different content, missing copy) profiles
+                            let profiles_to_cleanup =
+                                move_cleanup_profiles(self.state.move_validation.as_ref());
 
                             let action = ScreenAction::MoveToCommon {
                                 file_index: idx,
@@ -1306,7 +1293,7 @@ impl DotfileSelectionScreen {
 
         // Handle explicit chars 'y' and 'n'
         match key_code {
-            KeyCode::Char('y' | 'f') => {
+            KeyCode::Char('y') => {
                 if let Some(idx) = self.state.confirm_move {
                     if idx < self.state.dotfiles.len() {
                         let dotfile = &self.state.dotfiles[idx];
@@ -1328,28 +1315,10 @@ impl DotfileSelectionScreen {
                         }
 
                         // Get profiles to cleanup from validation
-                        // Include both auto-resolvable (same content) AND forced (different content) profiles
-                        let profiles_to_cleanup = self
-                            .state
-                            .move_validation
-                            .as_ref()
-                            .map(|v| {
-                                let mut profiles = v.profiles_to_cleanup.clone();
-                                // When user forces, also include profiles with different content
-                                for conflict in &v.conflicts {
-                                    if let crate::utils::MoveToCommonConflict::DifferentContentInProfile {
-                                        profile_name,
-                                        ..
-                                    } = conflict
-                                    {
-                                        if !profiles.contains(profile_name) {
-                                            profiles.push(profile_name.clone());
-                                        }
-                                    }
-                                }
-                                profiles
-                            })
-                            .unwrap_or_default();
+                        // Include both auto-resolvable (same content) AND forced
+                        // (different content, missing copy) profiles
+                        let profiles_to_cleanup =
+                            move_cleanup_profiles(self.state.move_validation.as_ref());
 
                         let action = ScreenAction::MoveToCommon {
                             file_index: idx,
@@ -1498,6 +1467,7 @@ impl DotfileSelectionScreen {
                 matches!(
                     c,
                     crate::utils::MoveToCommonConflict::DifferentContentInProfile { .. }
+                        | crate::utils::MoveToCommonConflict::MissingCopyInProfile { .. }
                         | crate::utils::MoveToCommonConflict::PathHierarchyConflict { .. }
                 )
             });
@@ -1529,9 +1499,19 @@ impl DotfileSelectionScreen {
 
         // Message
         let msg = if is_moving_to_common {
-            format!(
+            let mut msg = format!(
                 "Move '{dotfile_name}' to common files?\nIt will become available to all profiles."
-            )
+            );
+            // Name the copies the confirm will delete, so nothing goes silently.
+            if let Some(v) = &self.state.move_validation {
+                if !v.profiles_to_cleanup.is_empty() {
+                    msg.push_str(&format!(
+                        "\n\nAlso delete the identical copies in: {}.",
+                        v.profiles_to_cleanup.join(", ")
+                    ));
+                }
+            }
+            msg
         } else {
             format!(
                 "Move '{dotfile_name}' back to profile?\nIt will no longer be available to other profiles."
@@ -1573,29 +1553,34 @@ impl DotfileSelectionScreen {
         let mut conflict_lines = Vec::new();
         if let Some(ref validation) = self.state.move_validation {
             for conflict in &validation.conflicts {
-                if let crate::utils::MoveToCommonConflict::DifferentContentInProfile {
-                    profile_name,
-                    size_diff,
-                } = conflict
-                {
-                    let size_text = if let Some((size1, size2)) = size_diff {
-                        format!(" ({} vs {})", format_size(*size1), format_size(*size2))
-                    } else {
-                        String::new()
-                    };
-                    conflict_lines.push(format!("  • {profile_name}{size_text}"));
+                match conflict {
+                    crate::utils::MoveToCommonConflict::DifferentContentInProfile {
+                        profile_name,
+                        size_diff,
+                    } => {
+                        let size_text = if let Some((size1, size2)) = size_diff {
+                            format!(" ({} vs {})", format_size(*size1), format_size(*size2))
+                        } else {
+                            String::new()
+                        };
+                        conflict_lines
+                            .push(format!("  • {profile_name} — different content{size_text}"));
+                    }
+                    crate::utils::MoveToCommonConflict::MissingCopyInProfile { profile_name } => {
+                        conflict_lines.push(format!("  • {profile_name} — (no local copy)"));
+                    }
+                    _ => {}
                 }
             }
         }
 
         let conflict_list = conflict_lines.join("\n");
         let msg = format!(
-            "⚠ \"{dotfile_name}\" exists in other profiles with DIFFERENT\n\
-            content:\n\n{conflict_list}\n\n\
-            If you proceed, their versions will be DELETED and\n\
-            replaced with the common version.\n\n\
-            Tip: To preserve different configs, remove them from\n\
-            sync first in each profile."
+            "⚠ \"{dotfile_name}\" also exists in other profiles:\n\n{conflict_list}\n\n\
+            If you proceed, those copies will be DELETED from sync\n\
+            and replaced with the common version.\n\n\
+            Tip: To keep them, remove the file from sync in those\n\
+            profiles first."
         );
 
         let k = |a| config.keymap.get_key_display_for_action(a);
@@ -1605,7 +1590,7 @@ impl DotfileSelectionScreen {
             k(crate::keymap::Action::Quit)
         );
 
-        let dialog = Dialog::new("Content Differs", &msg)
+        let dialog = Dialog::new("Copies in Other Profiles", &msg)
             // .height(40)
             .variant(DialogVariant::Warning)
             .footer(&footer_text);
@@ -1935,19 +1920,33 @@ impl DotfileSelectionScreen {
         if dotfile.is_common {
             info!("Removing common file from sync: {}", relative_path);
 
-            match SyncService::remove_common_file_from_sync(config, &relative_path) {
-                Ok(crate::services::RemoveFileResult::Success) => {
-                    // Update state
-                    self.state.selected_for_sync.remove(&file_index);
-                    self.state.dotfiles[file_index].synced = false;
-                    self.state.dotfiles[file_index].is_common = false;
+            match SyncService::remove_common_file_from_sync(
+                config,
+                &relative_path,
+                self.state.backup_enabled,
+            ) {
+                Ok(crate::services::RemoveFileResult::Success(change)) => {
+                    // Update state: a fallback link keeps the entry synced.
+                    apply_remove_change(
+                        &mut self.state.dotfiles[file_index],
+                        &mut self.state.selected_for_sync,
+                        file_index,
+                        &change,
+                    );
 
                     info!(
                         "Successfully removed common file from sync: {}",
                         relative_path
                     );
+                    let message = match &change {
+                        crate::services::HomeChange::Linked(layer) => format!(
+                            "Removed {relative_path} from common; ~/{relative_path} now links \
+                             to the '{layer}' copy"
+                        ),
+                        _ => format!("Removed {relative_path} from sync"),
+                    };
                     Ok(ActionResult::ShowToast {
-                        message: format!("Removed {relative_path} from sync"),
+                        message,
                         variant: crate::widgets::ToastVariant::Success,
                     })
                 }
@@ -1972,15 +1971,30 @@ impl DotfileSelectionScreen {
         } else {
             info!("Removing file from sync: {}", relative_path);
 
-            match SyncService::remove_file_from_sync(config, &relative_path) {
-                Ok(crate::services::RemoveFileResult::Success) => {
-                    // Update state
-                    self.state.selected_for_sync.remove(&file_index);
-                    self.state.dotfiles[file_index].synced = false;
+            match SyncService::remove_file_from_sync(
+                config,
+                &relative_path,
+                self.state.backup_enabled,
+            ) {
+                Ok(crate::services::RemoveFileResult::Success(change)) => {
+                    // Update state: a fallback link keeps the entry synced.
+                    apply_remove_change(
+                        &mut self.state.dotfiles[file_index],
+                        &mut self.state.selected_for_sync,
+                        file_index,
+                        &change,
+                    );
 
                     info!("Successfully removed file from sync: {}", relative_path);
+                    let message = match &change {
+                        crate::services::HomeChange::Linked(layer) => format!(
+                            "Removed {relative_path} from sync; ~/{relative_path} now links \
+                             to the '{layer}' copy"
+                        ),
+                        _ => format!("Removed {relative_path} from sync"),
+                    };
                     Ok(ActionResult::ShowToast {
-                        message: format!("Removed {relative_path} from sync"),
+                        message,
                         variant: crate::widgets::ToastVariant::Success,
                     })
                 }
@@ -2158,7 +2172,7 @@ impl DotfileSelectionScreen {
             // Move from common to profile
             info!("Moving {} from common to profile", relative_path);
 
-            match SyncService::move_from_common(config, &relative_path) {
+            match SyncService::move_from_common(config, &relative_path, self.state.backup_enabled) {
                 Ok(()) => {
                     // Update state
                     self.state.dotfiles[file_index].is_common = false;
@@ -2186,12 +2200,13 @@ impl DotfileSelectionScreen {
             );
 
             let result = if profiles_to_cleanup.is_empty() {
-                SyncService::move_to_common(config, &relative_path)
+                SyncService::move_to_common(config, &relative_path, self.state.backup_enabled)
             } else {
                 SyncService::move_to_common_with_cleanup(
                     config,
                     &relative_path,
                     &profiles_to_cleanup,
+                    self.state.backup_enabled,
                 )
             };
 
@@ -2228,6 +2243,73 @@ fn inherited_notice(dotfile: &crate::file_manager::Dotfile) -> Option<ScreenActi
             message: format!("Inherited from '{layer}'. Change it in that profile."),
             variant: crate::widgets::ToastVariant::Info,
         })
+}
+
+/// Apply what removing a file did to the home path to the list entry.
+///
+/// `Linked(layer)`: the home path now links to `layer`'s copy, so the file is
+/// still synced — from that layer, not from the one removed. Anything else
+/// (`Restored`, or `Unchanged`, which the remove paths cannot produce): the
+/// entry left sync for this profile.
+fn apply_remove_change(
+    dotfile: &mut Dotfile,
+    selected: &mut std::collections::HashSet<usize>,
+    index: usize,
+    change: &crate::services::HomeChange,
+) {
+    if let crate::services::HomeChange::Linked(layer) = change {
+        dotfile.synced = true;
+        dotfile.is_common = layer == "common";
+        dotfile.inherited_from = if dotfile.is_common {
+            None
+        } else {
+            Some(layer.clone())
+        };
+    } else {
+        selected.remove(&index);
+        dotfile.synced = false;
+        dotfile.is_common = false;
+        dotfile.inherited_from = None;
+    }
+}
+
+/// The Move footer entry for a selected file: `None` when the Move action is
+/// always refused for it — inherited files are read-only in this list.
+fn move_footer_label(dotfile: &Dotfile) -> Option<&'static str> {
+    if dotfile.inherited_from.is_some() {
+        None
+    } else if dotfile.is_common {
+        Some("Move to Profile")
+    } else {
+        Some("Move to Common")
+    }
+}
+
+/// The profiles whose stored copies a confirmed move deletes.
+///
+/// Identical copies are always in the list (the plain dialog names them);
+/// different-content and missing-copy profiles join only once the user has
+/// confirmed or forced the named warning dialog.
+fn move_cleanup_profiles(validation: Option<&crate::utils::MoveToCommonValidation>) -> Vec<String> {
+    let Some(v) = validation else {
+        return Vec::new();
+    };
+    let mut profiles = v.profiles_to_cleanup.clone();
+    for conflict in &v.conflicts {
+        let name = match conflict {
+            crate::utils::MoveToCommonConflict::DifferentContentInProfile {
+                profile_name, ..
+            }
+            | crate::utils::MoveToCommonConflict::MissingCopyInProfile { profile_name } => {
+                profile_name
+            }
+            _ => continue,
+        };
+        if !profiles.contains(name) {
+            profiles.push(name.clone());
+        }
+    }
+    profiles
 }
 
 fn format_size(bytes: u64) -> String {
@@ -2489,6 +2571,145 @@ mod tests {
         assert!(inherited_notice(&dotfile(".x", false, Some("macos"))).is_some());
         assert!(inherited_notice(&dotfile(".x", false, None)).is_none());
         assert!(inherited_notice(&dotfile(".x", true, None)).is_none());
+    }
+
+    #[test]
+    fn remove_falling_back_to_an_ancestor_keeps_the_entry_synced() {
+        let mut screen = DotfileSelectionScreen::new();
+        screen.state.dotfiles = vec![dotfile(".a", false, None)];
+        screen.state.selected_for_sync.insert(0);
+
+        apply_remove_change(
+            &mut screen.state.dotfiles[0],
+            &mut screen.state.selected_for_sync,
+            0,
+            &crate::services::HomeChange::Linked("macos".to_string()),
+        );
+
+        let entry = &screen.state.dotfiles[0];
+        assert!(entry.synced, "the home path links to the ancestor's copy");
+        assert!(!entry.is_common);
+        assert_eq!(entry.inherited_from.as_deref(), Some("macos"));
+        assert!(screen.state.selected_for_sync.contains(&0));
+    }
+
+    #[test]
+    fn remove_falling_back_to_common_marks_the_entry_common() {
+        let mut screen = DotfileSelectionScreen::new();
+        screen.state.dotfiles = vec![dotfile(".a", false, None)];
+        screen.state.selected_for_sync.insert(0);
+
+        apply_remove_change(
+            &mut screen.state.dotfiles[0],
+            &mut screen.state.selected_for_sync,
+            0,
+            &crate::services::HomeChange::Linked("common".to_string()),
+        );
+
+        let entry = &screen.state.dotfiles[0];
+        assert!(entry.synced);
+        assert!(entry.is_common);
+        assert_eq!(entry.inherited_from, None);
+        assert!(screen.state.selected_for_sync.contains(&0));
+    }
+
+    #[test]
+    fn remove_restoring_the_home_file_marks_the_entry_unsynced() {
+        let mut screen = DotfileSelectionScreen::new();
+        screen.state.dotfiles = vec![dotfile(".a", true, None)];
+        screen.state.selected_for_sync.insert(0);
+
+        apply_remove_change(
+            &mut screen.state.dotfiles[0],
+            &mut screen.state.selected_for_sync,
+            0,
+            &crate::services::HomeChange::Restored,
+        );
+
+        let entry = &screen.state.dotfiles[0];
+        assert!(!entry.synced);
+        assert!(!entry.is_common);
+        assert_eq!(entry.inherited_from, None);
+        assert!(!screen.state.selected_for_sync.contains(&0));
+    }
+
+    #[test]
+    fn move_cleanup_profiles_lists_identical_and_confirmed_conflict_copies() {
+        use crate::utils::{MoveToCommonConflict, MoveToCommonValidation};
+
+        let validation = MoveToCommonValidation {
+            can_proceed: false,
+            conflicts: vec![
+                MoveToCommonConflict::SameContentInProfile {
+                    profile_name: "air".to_string(),
+                },
+                MoveToCommonConflict::DifferentContentInProfile {
+                    profile_name: "linux".to_string(),
+                    size_diff: None,
+                },
+                MoveToCommonConflict::MissingCopyInProfile {
+                    profile_name: "server".to_string(),
+                },
+            ],
+            all_auto_resolvable: false,
+            profiles_to_cleanup: vec!["air".to_string()],
+        };
+
+        // A confirmed move deletes identical copies, and the named
+        // different-content and missing-copy ones too.
+        assert_eq!(
+            move_cleanup_profiles(Some(&validation)),
+            vec!["air", "linux", "server"]
+        );
+
+        assert_eq!(move_cleanup_profiles(None).len(), 0);
+    }
+
+    #[test]
+    fn move_confirm_ignores_the_undocumented_f_key() {
+        let mut screen = DotfileSelectionScreen::new();
+        screen.state.dotfiles = vec![dotfile(".a", false, None)];
+        screen.state.confirm_move = Some(0);
+        let config = Config::default();
+
+        // 'f' appears in no dialog footer and no keymap: it must not force a
+        // move (which deletes sibling copies).
+        let action = screen
+            .handle_move_confirm(KeyCode::Char('f'), &config)
+            .unwrap();
+        assert!(matches!(action, ScreenAction::None), "{action:?}");
+        assert_eq!(
+            screen.state.confirm_move,
+            Some(0),
+            "the dialog stays open on an unhandled key"
+        );
+
+        // The documented keys still work.
+        let action = screen
+            .handle_move_confirm(KeyCode::Char('y'), &config)
+            .unwrap();
+        assert!(
+            matches!(action, ScreenAction::MoveToCommon { .. }),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn footer_omits_the_move_entry_for_inherited_files() {
+        // Inherited files are read-only here: Move is always refused, so the
+        // footer must not offer it.
+        assert_eq!(
+            move_footer_label(&dotfile(".a", false, Some("macos"))),
+            None
+        );
+        assert_eq!(
+            move_footer_label(&dotfile(".a", true, None)),
+            Some("Move to Profile")
+        );
+        assert_eq!(
+            move_footer_label(&dotfile(".a", false, None)),
+            Some("Move to Common")
+        );
     }
 
     #[test]

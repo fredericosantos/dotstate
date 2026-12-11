@@ -39,7 +39,7 @@ action = "help"
 # Navigation: move_up, move_down, move_left, move_right, page_up, page_down, go_to_top, go_to_end, home, end
 # Selection: confirm, cancel, toggle_select, select_all, deselect_all
 # Global: quit, help
-# Actions: delete, edit, create, search, refresh, sync, check_status, install
+# Actions: delete, edit, create, create_common, import, move, search, refresh, sync, check_status, install
 # Text editing: backspace, delete_char
 # Navigation: next_tab, prev_tab
 # Scroll: scroll_up, scroll_down
