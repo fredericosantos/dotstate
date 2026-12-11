@@ -615,7 +615,9 @@ impl PackageService {
     }
 
     /// Get the packages in effect for a profile: its own plus those inherited from its
-    /// ancestors (child wins on name + manager). Common packages are listed separately.
+    /// ancestors (child wins on name + manager). Common packages are already
+    /// merged in as the lowest layer — do not append [`Self::get_common_packages`]
+    /// to the result, or common packages are double-counted.
     ///
     /// Use this for read and install paths. Editing paths (`add`, `remove`) keep using
     /// [`Self::get_packages`] because they only ever change the profile's own list.
