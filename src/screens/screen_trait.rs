@@ -184,7 +184,8 @@ pub enum ScreenAction {
         is_common: bool,
         /// Profiles whose copies need cleanup - only used when moving to
         /// common. Filled with same-content profiles by validation, plus
-        /// different-content profiles the user confirmed or forced.
+        /// different-content and missing-copy profiles the user confirmed
+        /// in the warning dialog.
         profiles_to_cleanup: Vec<String>,
     },
     // Profile management actions
