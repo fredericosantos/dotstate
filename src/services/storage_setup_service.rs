@@ -846,6 +846,82 @@ mod tests {
         );
     }
 
+    /// The real data-loss scenario: setup reuses an existing repo, a later
+    /// step fails, and cleanup must not delete the reused repo, its commit
+    /// or its uncommitted work. This test fails when the discovery failure
+    /// arm reports `cleanup_repo: true` for a repo setup did not create.
+    #[tokio::test]
+    async fn test_reused_repo_survives_failed_setup_cleanup() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_path = tmp.path().join("storage");
+
+        // A repo with one commit and one untracked file. Its origin is the
+        // GitHub URL setup builds, so `clone_or_open` reuses it without
+        // touching the network.
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let mut mgr = GitManager::open_or_init(&repo_path).unwrap();
+        std::fs::write(repo_path.join("tracked.txt"), "committed\n").unwrap();
+        mgr.commit_all("initial commit").unwrap();
+        std::fs::write(repo_path.join("untracked.txt"), "uncommitted work\n").unwrap();
+        mgr.add_remote("origin", "https://github.com/user/test-repo.git")
+            .unwrap();
+
+        let mut data = setup_data(false);
+        data.username = Some("user".to_string());
+
+        // Cloning step: the repo is reused, so setup did not create the dir.
+        let clone_result = StorageSetupService::handle_cloning_repo(data, &repo_path, false)
+            .await
+            .expect("the cloning step should succeed");
+        let data = match clone_result {
+            StepResult::Continue { setup_data, .. } => {
+                assert!(
+                    !setup_data.created_local_dir,
+                    "a reused repo was not created by this setup run"
+                );
+                setup_data
+            }
+            other => panic!("expected Continue, got {other:?}"),
+        };
+
+        // Make discovery fail: an invalid manifest.
+        std::fs::write(
+            repo_path.join(".dotstate-profiles.toml"),
+            "this is not valid toml [[[\n",
+        )
+        .unwrap();
+
+        let discover_result = StorageSetupService::handle_discovering_profiles(data, &repo_path)
+            .await
+            .expect("the step must return a result");
+        let cleanup_repo = match discover_result {
+            StepResult::Failed { cleanup_repo, .. } => cleanup_repo,
+            other => panic!("expected Failed, got {other:?}"),
+        };
+        assert!(
+            !cleanup_repo,
+            "cleanup must not delete a repo that setup reused"
+        );
+
+        // Cleanup with the failing step's flag: the repo, its commit and the
+        // untracked file must all survive.
+        let config_path = tmp.path().join("config.toml");
+        let mut config = Config {
+            repo_path: repo_path.clone(),
+            ..Default::default()
+        };
+        StorageSetupService::cleanup_failed_setup(&mut config, &config_path, cleanup_repo);
+
+        assert!(repo_path.join(".git").exists(), "the repo must survive");
+        assert!(
+            repo_path.join("untracked.txt").exists(),
+            "the untracked file must survive"
+        );
+        // git_cmd fails the test if the commit is gone.
+        let head = git_cmd(&repo_path, &["rev-parse", "HEAD"]);
+        assert!(!head.is_empty(), "the commit must survive");
+    }
+
     /// When discovery creates the default profile itself, the status
     /// message must report it as created, not "Found".
     #[test]
