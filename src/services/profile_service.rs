@@ -722,10 +722,7 @@ mod tests {
 
         let result = ProfileService::delete_profile(repo, "ghost", "main");
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("not found"));
+        assert!(result.unwrap_err().to_string().contains("not found"));
         assert!(
             repo.join("ghost").join(".keep").exists(),
             "a rejected delete must not destroy the folder"
@@ -845,7 +842,11 @@ mod tests {
                 .unwrap();
         assert_eq!(created, "child");
         let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
-        let child = manifest.profiles.iter().find(|p| p.name == "child").unwrap();
+        let child = manifest
+            .profiles
+            .iter()
+            .find(|p| p.name == "child")
+            .unwrap();
         assert_eq!(child.inherits.as_deref(), Some("parent"));
     }
 
@@ -857,19 +858,12 @@ mod tests {
         // The destination folder pre-exists, untracked, holding user data at
         // the exact path the copy would write.
         std::fs::create_dir_all(repo.join("dst").join(".config")).unwrap();
-        std::fs::write(
-            repo.join("dst").join(".config").join("file"),
-            "user data",
-        )
-        .unwrap();
+        std::fs::write(repo.join("dst").join(".config").join("file"), "user data").unwrap();
 
         let result =
             ProfileService::create_profile(repo, "dst", None, None, Some("src".to_string()));
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("dst"));
+        assert!(result.unwrap_err().to_string().contains("dst"));
         assert_eq!(
             std::fs::read_to_string(repo.join("dst").join(".config").join("file")).unwrap(),
             "user data",

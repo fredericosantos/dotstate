@@ -1749,17 +1749,16 @@ impl App {
                 // Reload the inherited list: the move changed what the profile
                 // resolves to (a moved package may now shadow or reveal an
                 // ancestor's entry). A reload failure degrades to empty and warns.
-                let inherited =
-                    match crate::services::PackageService::get_inherited_packages(
-                        &self.config.repo_path,
-                        &self.config.active_profile,
-                    ) {
-                        Ok(packages) => packages,
-                        Err(e) => {
-                            warn!("Failed to reload inherited packages after move: {}", e);
-                            Vec::new()
-                        }
-                    };
+                let inherited = match crate::services::PackageService::get_inherited_packages(
+                    &self.config.repo_path,
+                    &self.config.active_profile,
+                ) {
+                    Ok(packages) => packages,
+                    Err(e) => {
+                        warn!("Failed to reload inherited packages after move: {}", e);
+                        Vec::new()
+                    }
+                };
                 self.manage_packages_screen.apply_package_move(
                     moved_name,
                     to_common,

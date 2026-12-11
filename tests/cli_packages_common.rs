@@ -166,18 +166,15 @@ fn check_caches_inherited_under_profile_and_common_under_common() -> Result<()> 
     // Before the fix both landed under the profile, so the TUI never saw the
     // common status and a common package looked unknown.
     let cli = Cli::new()?;
-    assert!(cli
-        .add(&["--profile", "default"], "parenttool", "true")
-        .status_ok);
+    assert!(
+        cli.add(&["--profile", "default"], "parenttool", "true")
+            .status_ok
+    );
     assert!(cli.add(&["--common"], "commontool", "true").status_ok);
 
     // child inherits everything from default.
     let mut manifest = cli.env.load_manifest()?;
-    manifest.add_profile_with_inherits(
-        "child".to_string(),
-        None,
-        Some("default".to_string()),
-    );
+    manifest.add_profile_with_inherits("child".to_string(), None, Some("default".to_string()));
     manifest.save(&cli.env.repo_path)?;
 
     // Make child the active profile so `check` runs against it.

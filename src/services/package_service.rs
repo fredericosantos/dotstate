@@ -618,10 +618,7 @@ impl PackageService {
     ///
     /// A profile that is not in the manifest has no ancestors, so it inherits
     /// nothing: the result is empty, not an error.
-    pub fn get_inherited_packages(
-        repo_path: &Path,
-        profile_name: &str,
-    ) -> Result<Vec<Package>> {
+    pub fn get_inherited_packages(repo_path: &Path, profile_name: &str) -> Result<Vec<Package>> {
         let manifest = ProfileManifest::load_or_backfill(repo_path)?;
         if !manifest.has_profile(profile_name) {
             return Ok(Vec::new());
@@ -1684,7 +1681,10 @@ mod tests {
         let dir = repo_with_chain();
         let repo = dir.path();
         let msg = err_text(PackageService::move_package_to_common(repo, "ghost", 0));
-        assert!(msg.contains("Profile 'ghost' not found in manifest"), "{msg}");
+        assert!(
+            msg.contains("Profile 'ghost' not found in manifest"),
+            "{msg}"
+        );
         let msg = err_text(PackageService::move_package_to_common(repo, "work", 3));
         assert!(
             msg.contains("Package index 3 out of bounds in profile 'work'"),
@@ -1694,8 +1694,14 @@ mod tests {
         // The from-common move checks the index first, then the profile.
         PackageService::add_common_package(repo, make_test_package("curl")).unwrap();
         let msg = err_text(PackageService::move_package_from_common(repo, "work", 3));
-        assert!(msg.contains("Common package index 3 out of bounds"), "{msg}");
+        assert!(
+            msg.contains("Common package index 3 out of bounds"),
+            "{msg}"
+        );
         let msg = err_text(PackageService::move_package_from_common(repo, "ghost", 0));
-        assert!(msg.contains("Profile 'ghost' not found in manifest"), "{msg}");
+        assert!(
+            msg.contains("Profile 'ghost' not found in manifest"),
+            "{msg}"
+        );
     }
 }

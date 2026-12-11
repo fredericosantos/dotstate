@@ -77,8 +77,10 @@ impl Default for PackageCache {
                     e
                 );
                 Self {
-                    cache_file: std::env::temp_dir()
-                        .join(format!("dotstate-package-status-{}.json", std::process::id())),
+                    cache_file: std::env::temp_dir().join(format!(
+                        "dotstate-package-status-{}.json",
+                        std::process::id()
+                    )),
                     data: PackageCacheData::default(),
                 }
             }
@@ -300,10 +302,7 @@ mod tests {
         }
 
         fn cache_file(&self) -> std::path::PathBuf {
-            self.temp
-                .path()
-                .join("config")
-                .join("package_status.json")
+            self.temp.path().join("config").join("package_status.json")
         }
     }
 

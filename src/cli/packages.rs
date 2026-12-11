@@ -838,11 +838,7 @@ fn cmd_check(profile: Option<String>, common: bool) -> Result<()> {
 ///
 /// Each package's status caches under its [`package_cache_scope`] scope; see
 /// [`print_package_list`] for the `common_packages` argument.
-fn check_and_print_packages(
-    packages: &[Package],
-    cache_scope: &str,
-    common_packages: &[Package],
-) {
+fn check_and_print_packages(packages: &[Package], cache_scope: &str, common_packages: &[Package]) {
     use crate::utils::package_cache::PackageCache;
 
     let mut cache = PackageCache::new().unwrap_or_default();
@@ -1058,6 +1054,9 @@ mod tests {
             "child"
         );
         // The --common paths pass an empty list; their scope is already "common".
-        assert_eq!(package_cache_scope(&pkg("commontool"), &[], "common"), "common");
+        assert_eq!(
+            package_cache_scope(&pkg("commontool"), &[], "common"),
+            "common"
+        );
     }
 }

@@ -203,14 +203,13 @@ impl ManagePackagesScreen {
                 Vec::new()
             }
         };
-        let inherited =
-            match PackageService::get_inherited_packages(repo_path, &active_profile) {
-                Ok(packages) => packages,
-                Err(e) => {
-                    warn!("Failed to reload inherited packages: {}", e);
-                    Vec::new()
-                }
-            };
+        let inherited = match PackageService::get_inherited_packages(repo_path, &active_profile) {
+            Ok(packages) => packages,
+            Err(e) => {
+                warn!("Failed to reload inherited packages: {}", e);
+                Vec::new()
+            }
+        };
         let mut display = own.clone();
         display.extend(inherited);
         self.update_all_packages(common, display, own, &active_profile);
