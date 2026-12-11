@@ -198,3 +198,55 @@ fn renaming_an_inactive_parent_updates_links_inherited_by_the_active_child() -> 
     assert_eq!(entry.source, env.profile_file_path("macos2", ".vimrc"));
     Ok(())
 }
+
+// ============================================================================
+// Finding 5: a switch with failed links must not report success
+// ============================================================================
+
+#[test]
+fn switch_rolls_back_when_a_link_fails() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("default")
+        .with_profile("work")
+        .with_synced_file("default", ".default-file", "default content")
+        .with_env_override()
+        .build()?;
+
+    // The manifest lists .work-file, but the file is not on disk: activating
+    // it will fail with "source does not exist".
+    let mut manifest = env.load_manifest()?;
+    manifest
+        .profiles
+        .iter_mut()
+        .find(|p| p.name == "work")
+        .unwrap()
+        .synced_files
+        .push(".work-file".to_string());
+    manifest.save(&env.repo_path)?;
+
+    // Start on the default profile.
+    dotstate::services::ProfileService::activate_profile(&env.repo_path, "default", false)?;
+    env.assert_symlink_points_to(
+        ".default-file",
+        &env.profile_file_path("default", ".default-file"),
+    );
+
+    // Switch to work: one of its links cannot be created.
+    let result = dotstate::services::ProfileService::switch_profile(
+        &env.repo_path,
+        "default",
+        "work",
+        false,
+    );
+    assert!(
+        result.is_err(),
+        "a switch with a failed link must not report success"
+    );
+
+    // The old profile must be back in place.
+    env.assert_symlink_points_to(
+        ".default-file",
+        &env.profile_file_path("default", ".default-file"),
+    );
+    Ok(())
+}

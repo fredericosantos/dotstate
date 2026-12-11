@@ -265,38 +265,43 @@ impl ProfileService {
 
         // Step 2: Activate new profile with resolved files (includes inherited + common)
         let created = match symlink_mgr.activate_resolved(target_profile_name, &resolved_files) {
-            Ok(ops) => ops,
-            Err(e) => {
-                error!(
-                    "Failed to activate profile '{}': {}",
-                    target_profile_name, e
-                );
-                // Attempt rollback: resolve old profile files lazily (only needed on failure)
-                warn!("Attempting rollback to profile '{}'", old_profile_name);
-                let rollback_result =
-                    manifest
-                        .resolve_files(old_profile_name)
-                        .and_then(|old_files| {
-                            symlink_mgr.activate_resolved(old_profile_name, &old_files)
-                        });
-                if let Err(rollback_err) = rollback_result {
-                    error!(
-                        "Rollback also failed for profile '{}': {}",
-                        old_profile_name, rollback_err
+            Ok(ops) => {
+                // Individual links can still fail even when the call itself
+                // succeeded (missing source, link guard). Do not count them
+                // as created or announce a half-switched home as a success.
+                let failures: Vec<String> = ops
+                    .iter()
+                    .filter_map(|op| match &op.status {
+                        OperationStatus::Failed(msg) => {
+                            Some(format!("{}: {msg}", op.target.display()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if failures.is_empty() {
+                    ops
+                } else {
+                    let cause = anyhow::anyhow!(
+                        "{} link(s) failed to create: {}",
+                        failures.len(),
+                        failures.join("; ")
                     );
-                    return Err(anyhow::anyhow!(
-                        "Failed to activate new profile '{target_profile_name}': {e}. \
-                         Rollback to '{old_profile_name}' also failed: {rollback_err}. \
-                         Run 'dotstate activate' to restore symlinks."
+                    return Err(Self::rollback_failed_switch(
+                        &manifest,
+                        &mut symlink_mgr,
+                        old_profile_name,
+                        target_profile_name,
+                        cause,
                     ));
                 }
-                warn!(
-                    "Rollback succeeded — old profile '{}' restored",
-                    old_profile_name
-                );
-                return Err(anyhow::anyhow!(
-                    "Failed to activate profile '{target_profile_name}': {e}. \
-                     Rolled back to '{old_profile_name}'."
+            }
+            Err(e) => {
+                return Err(Self::rollback_failed_switch(
+                    &manifest,
+                    &mut symlink_mgr,
+                    old_profile_name,
+                    target_profile_name,
+                    e,
                 ));
             }
         };
@@ -316,6 +321,50 @@ impl ProfileService {
             created_count: created.len(),
             packages: resolved_packages,
         })
+    }
+
+    /// Roll a failed switch back to the old profile and build the error that
+    /// reports what went wrong.
+    fn rollback_failed_switch(
+        manifest: &ProfileManifest,
+        symlink_mgr: &mut SymlinkManager,
+        old_profile_name: &str,
+        target_profile_name: &str,
+        cause: anyhow::Error,
+    ) -> anyhow::Error {
+        error!(
+            "Failed to activate profile '{}': {}",
+            target_profile_name, cause
+        );
+        // Attempt rollback: resolve old profile files lazily (only needed on failure)
+        warn!("Attempting rollback to profile '{}'", old_profile_name);
+        let rollback_result = manifest
+            .resolve_files(old_profile_name)
+            .and_then(|old_files| symlink_mgr.activate_resolved(old_profile_name, &old_files));
+
+        match rollback_result {
+            Err(rollback_err) => {
+                error!(
+                    "Rollback also failed for profile '{}': {}",
+                    old_profile_name, rollback_err
+                );
+                anyhow::anyhow!(
+                    "Failed to activate new profile '{target_profile_name}': {cause}. \
+                     Rollback to '{old_profile_name}' also failed: {rollback_err}. \
+                     Run 'dotstate activate' to restore symlinks."
+                )
+            }
+            Ok(_) => {
+                warn!(
+                    "Rollback succeeded — old profile '{}' restored",
+                    old_profile_name
+                );
+                anyhow::anyhow!(
+                    "Failed to activate profile '{target_profile_name}': {cause}. \
+                     Rolled back to '{old_profile_name}'."
+                )
+            }
+        }
     }
 
     /// Rename a profile.
