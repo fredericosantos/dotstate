@@ -268,7 +268,7 @@ In the TUI, go to **Manage Profiles** and press `C` to create a new profile. You
 
 - **Start blank** for a completely new setup
 - **Inherit from an existing profile** to create a live link — the child automatically gets all parent files and packages, and you only override what's different
-- **Copy from an existing profile** to carry over files and packages as a one-time snapshot — great for setting up a similar machine quickly
+- **Copy from an existing profile** to carry over its files as a one-time snapshot — great for setting up a similar machine quickly (packages are not copied)
 
 **Inherit vs Copy:** Inheritance is a live relationship — changes to the parent are reflected in the child. Copy is a one-time fork — after creation, the two profiles are independent.
 
