@@ -712,6 +712,11 @@ impl PackageService {
 
     /// Move a package from a profile to the common section.
     ///
+    /// The move is checked against the single name-uniqueness rule (see
+    /// [`Self::check_name_available`]) before anything is written: the check runs
+    /// on the state the move would produce, so the package cannot clash with its
+    /// own entry in either list.
+    ///
     /// Returns `(common_packages, profile_packages)` after the move.
     pub fn move_package_to_common(
         repo_path: &Path,
@@ -719,6 +724,37 @@ impl PackageService {
         index: usize,
     ) -> Result<(Vec<Package>, Vec<Package>)> {
         let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
+
+        // Resolve the package first; the error messages match the manifest method
+        // below so existing callers see the same failures.
+        let package = manifest
+            .profiles
+            .iter()
+            .find(|p| p.name == profile)
+            .ok_or_else(|| anyhow::anyhow!("Profile '{profile}' not found in manifest"))?
+            .packages
+            .get(index)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!("Package index {index} out of bounds in profile '{profile}'")
+            })?;
+
+        // Probe state: the manifest as it will look after the move (package out
+        // of the profile's list). Checking the real manifest before the move
+        // would clash with the package's own source entry; checking after the
+        // move would clash with its own destination entry.
+        let mut probe = manifest.clone();
+        if let Some(p) = probe.profiles.iter_mut().find(|p| p.name == profile) {
+            p.packages.remove(index);
+        }
+        Self::check_name_available(
+            &probe,
+            PackageScope::Common,
+            &package.name,
+            &package.manager,
+            None,
+        )?;
+
         manifest.move_package_to_common(profile, index)?;
         manifest.save(repo_path)?;
         let common = manifest.common.packages.clone();
@@ -733,6 +769,11 @@ impl PackageService {
 
     /// Move a package from the common section to a profile.
     ///
+    /// The move is checked against the single name-uniqueness rule (see
+    /// [`Self::check_name_available`]) before anything is written: the check runs
+    /// on the state the move would produce, so the package cannot clash with its
+    /// own entry in either list.
+    ///
     /// Returns `(common_packages, profile_packages)` after the move.
     pub fn move_package_from_common(
         repo_path: &Path,
@@ -740,6 +781,31 @@ impl PackageService {
         index: usize,
     ) -> Result<(Vec<Package>, Vec<Package>)> {
         let mut manifest = ProfileManifest::load_or_backfill(repo_path)?;
+
+        // Same checks, same order and messages as the manifest method below.
+        if index >= manifest.common.packages.len() {
+            return Err(anyhow::anyhow!(
+                "Common package index {index} out of bounds"
+            ));
+        }
+        if !manifest.has_profile(profile) {
+            return Err(anyhow::anyhow!("Profile '{profile}' not found in manifest"));
+        }
+        let package = manifest.common.packages[index].clone();
+
+        // Probe state: the manifest as it will look after the move (package out
+        // of common), so the rule can run without the package clashing with its
+        // own source entry.
+        let mut probe = manifest.clone();
+        probe.common.packages.remove(index);
+        Self::check_name_available(
+            &probe,
+            PackageScope::Profile(profile),
+            &package.name,
+            &package.manager,
+            None,
+        )?;
+
         manifest.move_package_from_common_by_index(profile, index)?;
         manifest.save(repo_path)?;
         let common = manifest.common.packages.clone();
@@ -1439,5 +1505,115 @@ mod tests {
             PackageService::descendants(&manifest, "base"),
             ["work", "laptop"]
         );
+    }
+
+    // ---- moves go through the name rule ----
+
+    #[test]
+    fn test_move_to_common_rejected_when_another_profile_has_the_name() {
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        PackageService::add_package(repo, "work", make_test_package("git")).unwrap();
+        // Unrelated profiles may both define `git` — but moving one into common
+        // would create the clash `add_common_package` rejects.
+        PackageService::add_package(repo, "other", make_pkg_with("git", PackageManager::Apt))
+            .unwrap();
+
+        let msg = err_text(PackageService::move_package_to_common(repo, "work", 0));
+        assert!(msg.contains("already defined in profile 'other'"), "{msg}");
+
+        // Nothing changed on disk.
+        assert!(PackageService::get_common_packages(repo)
+            .unwrap()
+            .is_empty());
+        let names: Vec<_> = PackageService::get_packages(repo, "work")
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["git"]);
+    }
+
+    #[test]
+    fn test_move_to_common_succeeds_without_a_clash() {
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        PackageService::add_package(repo, "work", make_test_package("git")).unwrap();
+
+        let (common, profile) = PackageService::move_package_to_common(repo, "work", 0).unwrap();
+        assert_eq!(common.len(), 1);
+        assert_eq!(common[0].name, "git");
+        assert!(profile.is_empty());
+
+        // The moved package now guards every profile's own list.
+        let msg = err_text(PackageService::add_package(
+            repo,
+            "other",
+            make_test_package("git"),
+        ));
+        assert!(msg.contains("already defined in common"), "{msg}");
+    }
+
+    #[test]
+    fn test_move_from_common_rejected_when_inherited_with_different_manager() {
+        // Pre-existing clash state (hand-built, as if written before the rule):
+        // common has git/brew and base (work's ancestor) has git/apt. Moving
+        // common's git into work would leave work's resolved list with both.
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        let mut manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        manifest
+            .common
+            .packages
+            .push(make_pkg_with("git", PackageManager::Brew));
+        manifest
+            .profiles
+            .iter_mut()
+            .find(|p| p.name == "base")
+            .unwrap()
+            .packages
+            .push(make_pkg_with("git", PackageManager::Apt));
+        manifest.save(repo).unwrap();
+
+        let msg = err_text(PackageService::move_package_from_common(repo, "work", 0));
+        assert!(msg.contains("inherited from 'base'"), "{msg}");
+
+        // Nothing changed on disk.
+        assert_eq!(PackageService::get_common_packages(repo).unwrap().len(), 1);
+        assert!(PackageService::get_packages(repo, "work")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_move_from_common_succeeds_without_a_clash() {
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        PackageService::add_common_package(repo, make_test_package("curl")).unwrap();
+
+        let (common, profile) = PackageService::move_package_from_common(repo, "work", 0).unwrap();
+        assert!(common.is_empty());
+        assert_eq!(profile.len(), 1);
+        assert_eq!(profile[0].name, "curl");
+    }
+
+    #[test]
+    fn test_move_errors_keep_their_existing_messages() {
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        let msg = err_text(PackageService::move_package_to_common(repo, "ghost", 0));
+        assert!(msg.contains("Profile 'ghost' not found in manifest"), "{msg}");
+        let msg = err_text(PackageService::move_package_to_common(repo, "work", 3));
+        assert!(
+            msg.contains("Package index 3 out of bounds in profile 'work'"),
+            "{msg}"
+        );
+
+        // The from-common move checks the index first, then the profile.
+        PackageService::add_common_package(repo, make_test_package("curl")).unwrap();
+        let msg = err_text(PackageService::move_package_from_common(repo, "work", 3));
+        assert!(msg.contains("Common package index 3 out of bounds"), "{msg}");
+        let msg = err_text(PackageService::move_package_from_common(repo, "ghost", 0));
+        assert!(msg.contains("Profile 'ghost' not found in manifest"), "{msg}");
     }
 }
