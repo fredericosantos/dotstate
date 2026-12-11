@@ -1934,16 +1934,20 @@ impl GitManager {
 
         // Clone with improved error handling
         let repo = builder.clone(&clone_url, path).map_err(|e| {
-            // Provide more detailed error message
+            // Provide more detailed error message. The URL is redacted:
+            // the error chain can reach user-facing output, and a token
+            // embedded in the URL must never be printed (CHANGELOG:
+            // credentials are redacted in all output).
             let error_msg = e.message();
             anyhow::anyhow!(
-                "Failed to clone repository from {url} to {path:?}\n\n\
+                "Failed to clone repository from {} to {path:?}\n\n\
                 Underlying error: {error_msg}\n\n\
                 Common causes:\n\
                 - Repository URL rewrite in .gitconfig (try: git config --global --unset url.git@github.com:.insteadOf)\n\
                 - Invalid or expired GitHub token\n\
                 - Network connectivity issues\n\
-                - Repository does not exist or is private and token lacks access"
+                - Repository does not exist or is private and token lacks access",
+                redact_credentials(url)
             )
         })?;
 
@@ -2559,6 +2563,34 @@ mod tests {
             "origin must not contain the token: {origin}"
         );
         assert_eq!(origin, remote.to_str().unwrap());
+    }
+
+    /// The libgit2 clone error must redact the token in the URL, like the
+    /// SSH clone path already does (CHANGELOG: credentials are redacted in
+    /// all output).
+    #[test]
+    fn test_clone_error_redacts_credentials() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("clone");
+        // Port 1 on loopback: connection refused without any DNS lookup.
+        let result = GitManager::clone_with_options(
+            "https://ghp_secret@127.0.0.1:1/nope.git",
+            &path,
+            None,
+            false,
+        );
+        let msg = match result {
+            Ok(_) => panic!("clone must fail against a closed port"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            !msg.contains("ghp_secret"),
+            "the error must not leak the token: {msg}"
+        );
+        assert!(
+            msg.contains("***"),
+            "the error must redact the credentials: {msg}"
+        );
     }
 
     /// `remove_credentials_from_url` must only touch `https://` URLs: the
