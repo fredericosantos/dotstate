@@ -33,9 +33,9 @@ use clap::{Parser, Subcommand};
 use clap_complete::Shell;
 use std::path::PathBuf;
 
-/// A friendly TUI tool for managing dotfiles with GitHub sync
+/// A friendly TUI tool for managing dotfiles with git sync (GitHub or local)
 #[derive(Parser, Debug)]
-#[command(name = "dotstate", version, about = "A friendly TUI tool for managing dotfiles with GitHub sync", long_about = None, disable_help_subcommand = true, arg_required_else_help = false)]
+#[command(name = "dotstate", version, about = "A friendly TUI tool for managing dotfiles with git sync (GitHub or local)", long_about = None, disable_help_subcommand = true, arg_required_else_help = false)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -135,7 +135,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Shows logs location and how to view them
+    /// Shows the log file location
     Logs,
     /// Configuration file location
     Config,
@@ -219,7 +219,9 @@ impl Cli {
             Some(Commands::Packages { command }) => packages::execute(command),
             Some(Commands::Completions { shell }) => completions::generate(shell),
             None => {
-                // No command provided, launch TUI
+                // No command provided: main() launches the TUI itself and
+                // only calls execute() with a command, so this arm is a
+                // no-op for library callers.
                 Ok(())
             }
         }
