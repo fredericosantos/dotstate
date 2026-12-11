@@ -10,7 +10,7 @@ mod common;
 use anyhow::Result;
 use common::TestEnv;
 use dotstate::config::Config;
-use dotstate::services::{AddFileResult, HomeChange, SiblingCopy, SyncService};
+use dotstate::services::{AddFileResult, HomeChange, RemoveFileResult, SiblingCopy, SyncService};
 use std::fs;
 
 fn env() -> Result<(TestEnv, Config)> {
@@ -547,6 +547,27 @@ fn move_backs_up_a_hand_replaced_home_file_when_backup_enabled() -> Result<()> {
         Some("hand-replaced"),
         "the hand-replaced home file was deleted without a backup"
     );
+    Ok(())
+}
+
+#[test]
+fn remove_reports_the_fallback_link() -> Result<()> {
+    let (env, config) = env()?;
+    env.create_home_file(".fb", "child")?;
+    add(&env, &config, ".fb", "macbook-pro")?;
+    seed(&env, "macos", ".fb", "parent")?;
+
+    // The active profile's copy is the winner; removing it falls back to the
+    // ancestor's, and the result must say so: the file is still synced.
+    let result = SyncService::remove_file_from_sync(&config, ".fb", false)?;
+    assert!(
+        matches!(
+            result,
+            RemoveFileResult::Success(HomeChange::Linked(ref layer)) if layer == "macos"
+        ),
+        "{result:?}"
+    );
+    env.assert_symlink_points_to(".fb", &env.profile_file_path("macos", ".fb"));
     Ok(())
 }
 

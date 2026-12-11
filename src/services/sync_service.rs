@@ -35,8 +35,10 @@ pub enum AddFileResult {
 /// Result of removing a file from sync.
 #[derive(Debug)]
 pub enum RemoveFileResult {
-    /// File was successfully removed from sync.
-    Success,
+    /// File was removed; carries what happened to the home path, so the UI
+    /// can keep the entry's sync state right when the removal fell back to
+    /// another layer instead of untracking it.
+    Success(HomeChange),
     /// File was not synced, no action taken.
     NotSynced,
 }
@@ -156,7 +158,7 @@ impl SyncService {
                 &config.active_profile,
                 backup_enabled,
             )? {
-                Some(_) => RemoveFileResult::Success,
+                Some(change) => RemoveFileResult::Success(change),
                 None => RemoveFileResult::NotSynced,
             },
         )
@@ -881,7 +883,7 @@ impl SyncService {
     ) -> Result<RemoveFileResult> {
         Ok(
             match Self::remove_file_from_layer(config, relative_path, "common", backup_enabled)? {
-                Some(_) => RemoveFileResult::Success,
+                Some(change) => RemoveFileResult::Success(change),
                 None => RemoveFileResult::NotSynced,
             },
         )

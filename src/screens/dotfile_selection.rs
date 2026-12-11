@@ -1947,18 +1947,28 @@ impl DotfileSelectionScreen {
                 &relative_path,
                 self.state.backup_enabled,
             ) {
-                Ok(crate::services::RemoveFileResult::Success) => {
-                    // Update state
-                    self.state.selected_for_sync.remove(&file_index);
-                    self.state.dotfiles[file_index].synced = false;
-                    self.state.dotfiles[file_index].is_common = false;
+                Ok(crate::services::RemoveFileResult::Success(change)) => {
+                    // Update state: a fallback link keeps the entry synced.
+                    apply_remove_change(
+                        &mut self.state.dotfiles[file_index],
+                        &mut self.state.selected_for_sync,
+                        file_index,
+                        &change,
+                    );
 
                     info!(
                         "Successfully removed common file from sync: {}",
                         relative_path
                     );
+                    let message = match &change {
+                        crate::services::HomeChange::Linked(layer) => format!(
+                            "Removed {relative_path} from common; ~/{relative_path} now links \
+                             to the '{layer}' copy"
+                        ),
+                        _ => format!("Removed {relative_path} from sync"),
+                    };
                     Ok(ActionResult::ShowToast {
-                        message: format!("Removed {relative_path} from sync"),
+                        message,
                         variant: crate::widgets::ToastVariant::Success,
                     })
                 }
@@ -1988,14 +1998,25 @@ impl DotfileSelectionScreen {
                 &relative_path,
                 self.state.backup_enabled,
             ) {
-                Ok(crate::services::RemoveFileResult::Success) => {
-                    // Update state
-                    self.state.selected_for_sync.remove(&file_index);
-                    self.state.dotfiles[file_index].synced = false;
+                Ok(crate::services::RemoveFileResult::Success(change)) => {
+                    // Update state: a fallback link keeps the entry synced.
+                    apply_remove_change(
+                        &mut self.state.dotfiles[file_index],
+                        &mut self.state.selected_for_sync,
+                        file_index,
+                        &change,
+                    );
 
                     info!("Successfully removed file from sync: {}", relative_path);
+                    let message = match &change {
+                        crate::services::HomeChange::Linked(layer) => format!(
+                            "Removed {relative_path} from sync; ~/{relative_path} now links \
+                             to the '{layer}' copy"
+                        ),
+                        _ => format!("Removed {relative_path} from sync"),
+                    };
                     Ok(ActionResult::ShowToast {
-                        message: format!("Removed {relative_path} from sync"),
+                        message,
                         variant: crate::widgets::ToastVariant::Success,
                     })
                 }
@@ -2244,6 +2265,37 @@ fn inherited_notice(dotfile: &crate::file_manager::Dotfile) -> Option<ScreenActi
             message: format!("Inherited from '{layer}'. Change it in that profile."),
             variant: crate::widgets::ToastVariant::Info,
         })
+}
+
+/// Apply what removing a file did to the home path to the list entry.
+///
+/// `Linked(layer)`: the home path now links to `layer`'s copy, so the file is
+/// still synced — from that layer, not from the one removed. Anything else
+/// (`Restored`, or `Unchanged`, which the remove paths cannot produce): the
+/// entry left sync for this profile.
+fn apply_remove_change(
+    dotfile: &mut Dotfile,
+    selected: &mut std::collections::HashSet<usize>,
+    index: usize,
+    change: &crate::services::HomeChange,
+) {
+    match change {
+        crate::services::HomeChange::Linked(layer) => {
+            dotfile.synced = true;
+            dotfile.is_common = layer == "common";
+            dotfile.inherited_from = if dotfile.is_common {
+                None
+            } else {
+                Some(layer.clone())
+            };
+        }
+        _ => {
+            selected.remove(&index);
+            dotfile.synced = false;
+            dotfile.is_common = false;
+            dotfile.inherited_from = None;
+        }
+    }
 }
 
 fn format_size(bytes: u64) -> String {
@@ -2505,6 +2557,66 @@ mod tests {
         assert!(inherited_notice(&dotfile(".x", false, Some("macos"))).is_some());
         assert!(inherited_notice(&dotfile(".x", false, None)).is_none());
         assert!(inherited_notice(&dotfile(".x", true, None)).is_none());
+    }
+
+    #[test]
+    fn remove_falling_back_to_an_ancestor_keeps_the_entry_synced() {
+        let mut screen = DotfileSelectionScreen::new();
+        screen.state.dotfiles = vec![dotfile(".a", false, None)];
+        screen.state.selected_for_sync.insert(0);
+
+        apply_remove_change(
+            &mut screen.state.dotfiles[0],
+            &mut screen.state.selected_for_sync,
+            0,
+            &crate::services::HomeChange::Linked("macos".to_string()),
+        );
+
+        let entry = &screen.state.dotfiles[0];
+        assert!(entry.synced, "the home path links to the ancestor's copy");
+        assert!(!entry.is_common);
+        assert_eq!(entry.inherited_from.as_deref(), Some("macos"));
+        assert!(screen.state.selected_for_sync.contains(&0));
+    }
+
+    #[test]
+    fn remove_falling_back_to_common_marks_the_entry_common() {
+        let mut screen = DotfileSelectionScreen::new();
+        screen.state.dotfiles = vec![dotfile(".a", false, None)];
+        screen.state.selected_for_sync.insert(0);
+
+        apply_remove_change(
+            &mut screen.state.dotfiles[0],
+            &mut screen.state.selected_for_sync,
+            0,
+            &crate::services::HomeChange::Linked("common".to_string()),
+        );
+
+        let entry = &screen.state.dotfiles[0];
+        assert!(entry.synced);
+        assert!(entry.is_common);
+        assert_eq!(entry.inherited_from, None);
+        assert!(screen.state.selected_for_sync.contains(&0));
+    }
+
+    #[test]
+    fn remove_restoring_the_home_file_marks_the_entry_unsynced() {
+        let mut screen = DotfileSelectionScreen::new();
+        screen.state.dotfiles = vec![dotfile(".a", true, None)];
+        screen.state.selected_for_sync.insert(0);
+
+        apply_remove_change(
+            &mut screen.state.dotfiles[0],
+            &mut screen.state.selected_for_sync,
+            0,
+            &crate::services::HomeChange::Restored,
+        );
+
+        let entry = &screen.state.dotfiles[0];
+        assert!(!entry.synced);
+        assert!(!entry.is_common);
+        assert_eq!(entry.inherited_from, None);
+        assert!(!screen.state.selected_for_sync.contains(&0));
     }
 
     #[test]
