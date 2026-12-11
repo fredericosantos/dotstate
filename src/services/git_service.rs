@@ -330,8 +330,10 @@ impl GitService {
                                 pulled_count: None,
                             };
                         }
-                        // Cleanup succeeded. The working tree was not modified;
-                        // the sync commit may still be on the branch.
+                        // Cleanup succeeded. The working tree was not
+                        // rewritten; the sync commit may still be on the
+                        // branch, and the worktree may differ from HEAD if
+                        // the rebase had already applied commits.
                         return SyncResult {
                             success: false,
                             message: format!(
@@ -340,7 +342,10 @@ impl GitService {
                                 and 'git log' to inspect it: the commit from \
                                 this sync may still be on the branch, and can \
                                 be undone with 'git reset --soft HEAD~1' if it \
-                                should not be pushed.",
+                                should not be pushed. The working tree may \
+                                also differ from HEAD if a rebase had already \
+                                applied commits — review 'git status' before \
+                                committing again.",
                                 Self::format_error_chain("Failed to pull from remote", &e)
                             ),
                             pulled_count: None,

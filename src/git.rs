@@ -2715,12 +2715,16 @@ mod tests {
 
     /// Cleanup after a failed operation must never rewrite the working
     /// tree: it holds the targets of the user's live config symlinks. An
-    /// uncommitted modification survives the cleanup.
+    /// uncommitted modification survives the cleanup. The repo has an
+    /// `origin` remote, like the real failed-pull case (no network is
+    /// touched: cleanup never contacts the remote).
     #[test]
     fn test_cleanup_failed_operation_preserves_worktree() {
         let tmp = TempDir::new().unwrap();
         let repo_path = tmp.path();
-        let mgr = GitManager::open_or_init(repo_path).unwrap();
+        let mut mgr = GitManager::open_or_init(repo_path).unwrap();
+        mgr.add_remote("origin", "https://github.com/user/repo.git")
+            .unwrap();
         std::fs::write(repo_path.join("tracked.txt"), "committed\n").unwrap();
         mgr.commit_all("initial").unwrap();
         let branch = mgr.get_current_branch().expect("branch after commit");
