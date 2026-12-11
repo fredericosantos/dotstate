@@ -99,7 +99,11 @@ impl FileManager {
             depth += 1;
         }
 
-        if depth >= MAX_SYMLINK_DEPTH {
+        // Error only when the chain did NOT fully resolve: hitting the
+        // depth limit is fine if the last hop landed on a real path.
+        // Testing `depth >= MAX` here rejected a chain of exactly
+        // MAX_SYMLINK_DEPTH symlinks even though it resolved completely.
+        if current.is_symlink() {
             warn!(
                 "Symlink depth exceeded (max {}) for: {:?}",
                 MAX_SYMLINK_DEPTH, path
@@ -589,6 +593,31 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Symlink depth exceeded"));
+    }
+
+    #[test]
+    fn test_resolve_symlink_chain_at_max_depth_resolves() {
+        let temp_dir = TempDir::new().unwrap();
+        let fm = FileManager {
+            home_dir: temp_dir.path().to_path_buf(),
+        };
+
+        // A chain of exactly MAX_SYMLINK_DEPTH (20) symlinks ending in a
+        // real file is fully resolved: the last hop lands on a non-symlink,
+        // so reaching the depth limit is not by itself an error.
+        let final_file = temp_dir.path().join("final_target");
+        File::create(&final_file).unwrap();
+
+        let mut next = final_file.clone();
+        for i in (0..20).rev() {
+            let link = temp_dir.path().join(format!("chain_link{i}"));
+            std::os::unix::fs::symlink(&next, &link).unwrap();
+            next = link;
+        }
+        // next is chain_link0 -> chain_link1 -> ... -> chain_link19 -> final_file
+
+        let resolved = fm.resolve_symlink(&next).unwrap();
+        assert_eq!(resolved, final_file);
     }
 
     #[test]
