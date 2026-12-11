@@ -40,6 +40,60 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
     report.results.iter().find(|r| r.check_name == check_name)
 }
 
+/// Finding 6: the Profiles existence check must cover the whole
+/// inheritance chain, not just the active profile's own list. A file
+/// stored in an ancestor profile and missing on disk must be reported.
+#[test]
+fn doctor_profile_files_check_covers_ancestor_layers() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("base")
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_env_override()
+        .build()?;
+
+    // work inherits from base; base stores a file work does not list.
+    let base_file = env.repo_file_path("base/.base-file");
+    std::fs::create_dir_all(base_file.parent().unwrap())?;
+    std::fs::write(&base_file, "base content")?;
+
+    let mut manifest = env.load_manifest()?;
+    manifest
+        .profiles
+        .iter_mut()
+        .find(|p| p.name == "base")
+        .unwrap()
+        .synced_files
+        .push(".base-file".to_string());
+    manifest
+        .profiles
+        .iter_mut()
+        .find(|p| p.name == "work")
+        .unwrap()
+        .inherits = Some("base".to_string());
+    manifest.save(&env.repo_path)?;
+
+    let config = doctor_config(&env, "work", false);
+
+    // With the ancestor file present, the check passes.
+    let report = run_doctor(config.clone(), false)?;
+    let res = result_for(&report, "profile_files").expect("profile_files check missing");
+    assert_eq!(res.status, ValidationStatus::Pass);
+
+    // Remove the ancestor's stored copy: the check must report it missing.
+    std::fs::remove_file(&base_file)?;
+    let report = run_doctor(config, false)?;
+    let res = result_for(&report, "profile_files").expect("profile_files check missing");
+    assert_eq!(
+        res.status,
+        ValidationStatus::Error,
+        "a file stored in an ancestor profile must be covered by the Profiles check"
+    );
+    assert!(res.message.contains("missing"));
+
+    Ok(())
+}
+
 /// Finding 5: the "Rebuild manifest" fix is offered exactly when loading
 /// the manifest failed, but `load_or_backfill` re-runs the same failing
 /// `load` and rebuilds nothing. The fix must move the corrupt file aside

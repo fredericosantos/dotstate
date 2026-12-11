@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::utils::{ProfileManifest, SymlinkManager};
+use crate::utils::{ProfileManifest, ResolvedFile, SymlinkManager};
 
 // ============================================================================
 // Types and Structs
@@ -965,8 +965,28 @@ impl Doctor {
                             start,
                         );
 
-                        // Check profile files exist in storage
-                        self.check_profile_files(&profile.name, &profile.synced_files)?;
+                        // Check every file the profile resolves to exists
+                        // in storage: its own list, its ancestors' lists and
+                        // common files (resolve_files walks the whole chain
+                        // and picks the winning layer per file).
+                        let resolve_start = Instant::now();
+                        match manifest.resolve_files(&profile.name) {
+                            Ok(resolved) => self.check_resolved_files(&resolved)?,
+                            Err(e) => {
+                                self.add_result(
+                                    "Profiles",
+                                    "profile_files",
+                                    &format!(
+                                        "Cannot resolve files for profile '{}': {e}",
+                                        profile.name
+                                    ),
+                                    ValidationStatus::Error,
+                                    None,
+                                    None,
+                                    resolve_start,
+                                );
+                            }
+                        }
                     } else {
                         self.add_result(
                             "Profiles",
@@ -980,11 +1000,13 @@ impl Doctor {
                             None,
                             start,
                         );
+                        // No resolvable profile: still check common storage.
+                        if !manifest.common.synced_files.is_empty() {
+                            self.check_common_files(&manifest.common.synced_files)?;
+                        }
                     }
-                }
-
-                // Check common files exist
-                if !manifest.common.synced_files.is_empty() {
+                } else if !manifest.common.synced_files.is_empty() {
+                    // No active profile: common files are the only layer.
                     self.check_common_files(&manifest.common.synced_files)?;
                 }
             }
@@ -1004,14 +1026,21 @@ impl Doctor {
         Ok(())
     }
 
-    fn check_profile_files(&mut self, profile_name: &str, files: &[String]) -> Result<()> {
+    /// Check that every file in a resolved set exists in storage at its
+    /// winning layer: `source_profile` is the profile (or `common`) that
+    /// `resolve_files` picked for that path.
+    fn check_resolved_files(&mut self, resolved: &[ResolvedFile]) -> Result<()> {
         let start = Instant::now();
-        let profile_path = self.config.repo_path.join(profile_name);
         let mut missing = Vec::new();
 
-        for file in files {
-            if !profile_path.join(file).exists() {
-                missing.push(file.clone());
+        for file in resolved {
+            let stored = self
+                .config
+                .repo_path
+                .join(&file.source_profile)
+                .join(&file.relative_path);
+            if !stored.exists() {
+                missing.push(format!("{}/{}", file.source_profile, file.relative_path));
             }
         }
 
@@ -1019,7 +1048,10 @@ impl Doctor {
             self.add_result(
                 "Profiles",
                 "profile_files",
-                &format!("All {} profile files exist in storage", files.len()),
+                &format!(
+                    "All {} files exist in storage (including inherited and common)",
+                    resolved.len()
+                ),
                 ValidationStatus::Pass,
                 None,
                 None,
@@ -1029,7 +1061,7 @@ impl Doctor {
             self.add_result(
                 "Profiles",
                 "profile_files",
-                &format!("{} profile files missing from storage", missing.len()),
+                &format!("{} files missing from storage", missing.len()),
                 ValidationStatus::Error,
                 None,
                 Some(missing.iter().take(5).cloned().collect()),
