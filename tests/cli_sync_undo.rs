@@ -63,6 +63,47 @@ fn run_sync(env: &TestEnv) -> (bool, String) {
     )
 }
 
+/// A missing repo path must not be initialised into a stray empty repo:
+/// sync refuses instead (matching `GitService::sync`).
+#[test]
+fn cli_sync_refuses_when_repo_path_is_missing() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("default")
+        .with_activated_profile("default")
+        .with_synced_file("default", ".testrc", "original\n")
+        .with_git()
+        .build()?;
+
+    // GitHub mode passes `is_repo_configured` without a repo directory
+    // (it only checks `github.is_some()`), which is how the stray-repo
+    // bug reached `open_or_init`.
+    let mut config = env.load_config()?;
+    config.repo_mode = dotstate::config::RepoMode::GitHub;
+    config.github = Some(dotstate::config::GitHubConfig {
+        owner: "user".to_string(),
+        repo: "repo".to_string(),
+        token: Some("ghp_test".to_string()),
+    });
+    env.save_config(&config)?;
+
+    // The configured repo directory does not exist.
+    std::fs::remove_dir_all(&env.repo_path)?;
+    assert!(!env.repo_path.exists());
+
+    let (success, output) = run_sync(&env);
+
+    assert!(!success, "sync must refuse: {output}");
+    assert!(
+        output.contains("Repository not found"),
+        "the error must say the repository is missing: {output}"
+    );
+    assert!(
+        !env.repo_path.exists(),
+        "sync must not initialise a stray repo at the configured path"
+    );
+    Ok(())
+}
+
 /// A conflicting remote commit must fail the sync, and the commit the CLI
 /// made for the local change must be undone (changes stay present).
 #[test]

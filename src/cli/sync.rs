@@ -21,6 +21,19 @@ pub fn execute(message: Option<String>) -> Result<()> {
     }
 
     let repo_path = &config.repo_path;
+
+    // Refuse to initialise a repo at the configured path: a missing
+    // directory means there is nothing to sync yet (matching
+    // `GitService::sync`). `open_or_init` would silently create a stray
+    // empty repo, and the first pull would then fail with a confusing
+    // "Remote 'origin' not found".
+    if !repo_path.exists() {
+        anyhow::bail!(
+            "Repository not found at {repo_path:?}\n\nPlease sync some files first, \
+             or run 'dotstate' to set up the repository."
+        );
+    }
+
     let git_mgr = GitManager::open_or_init(repo_path).context("Failed to open repository")?;
 
     let branch = git_mgr
