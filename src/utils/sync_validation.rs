@@ -178,7 +178,9 @@ pub fn directory_contains_synced_files(dir_path: &str, synced_files: &HashSet<St
             return true;
         }
 
-        // Check with/without leading dot variations
+        // Check with/without leading dot variations, component-wise:
+        // string-prefix matching would count ".config-backup/x" as inside
+        // ".config" and refuse the add with a wrong reason.
         let dir_with_dot = if normalized.starts_with('.') {
             normalized.to_string()
         } else {
@@ -190,11 +192,12 @@ pub fn directory_contains_synced_files(dir_path: &str, synced_files: &HashSet<St
             normalized
         };
 
-        let synced_str = synced_file.as_str();
-        if synced_str.starts_with(&dir_with_dot) && synced_str != dir_with_dot {
+        let with_dot = PathBuf::from(&dir_with_dot);
+        if synced_path.starts_with(&with_dot) && synced_path != with_dot {
             return true;
         }
-        if synced_str.starts_with(dir_without_dot) && synced_str != dir_without_dot {
+        let without_dot = PathBuf::from(dir_without_dot);
+        if synced_path.starts_with(&without_dot) && synced_path != without_dot {
             return true;
         }
     }
@@ -492,8 +495,11 @@ fn validate_single_symlink(
 
     // Check 3: Does the symlink point outside the root directory?
     if !canonical_target.starts_with(root_dir) {
-        // The symlink points outside - check if it's a directory
-        // If it's a directory, this could cause scope expansion
+        // copy_dir_all preserves symlinks verbatim - it never dereferences
+        // them. An absolute target keeps resolving from the copied
+        // location, so only a relative file target breaks: it would
+        // resolve against the repo directory after the copy and dangle.
+        // Flag those files like external directory symlinks.
         if canonical_target.is_dir() {
             // Check 4: Is it a large directory?
             match calculate_directory_size(&canonical_target) {
@@ -520,8 +526,12 @@ fn validate_single_symlink(
                     });
                 }
             }
+        } else if target.is_relative() {
+            issues.push(SymlinkIssue::External {
+                symlink_path: symlink_path.to_path_buf(),
+                target_path: canonical_target,
+            });
         }
-        // External symlinks to files are generally OK (dereferenced during copy)
     }
 
     Ok(())
@@ -663,11 +673,17 @@ pub fn validate_before_sync(
 
 /// Validate that we can create a symlink before deleting the original file
 ///
-/// This performs a dry-run check to ensure the symlink operation will succeed.
+/// This check is read-only apart from one transient probe file: it never
+/// creates directories. The symlink's parent folder may not exist yet (it
+/// is created together with the link), so the check walks up to the
+/// nearest existing ancestor and probes that. A failed validation leaves
+/// the filesystem exactly as it was.
+///
 /// It checks:
 /// 1. Original source file/directory exists (so we can copy it to repo)
-/// 2. Target parent directory can be created
-/// 3. Target location is writable
+/// 2. The target's parent chain resolves to an existing directory
+/// 3. That directory is writable (probed with a `.dotstate_write_test`
+///    file that is always removed)
 ///
 /// Note: `original_source` is the file in the home directory that will be copied.
 /// `_symlink_source` is where the symlink will point (in the repo, will be created).
@@ -684,40 +700,41 @@ pub fn validate_symlink_creation(
         )));
     }
 
-    // Check if target parent directory can be created
-    if let Some(parent) = target.parent() {
-        if !parent.exists() {
-            // Try to create it (dry run - we'll remove it if it's empty)
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create parent directory: {parent:?}"))?;
+    let Some(parent) = target.parent() else {
+        return Ok(ValidationResult::safe());
+    };
 
-            // Check if we created an empty directory (remove it for dry run)
-            if parent.read_dir()?.next().is_none() {
-                let _ = std::fs::remove_dir(parent);
-            }
-        } else if !parent.is_dir() {
-            return Ok(ValidationResult::unsafe_with(format!(
-                "Target parent exists but is not a directory: {parent:?}"
-            )));
-        }
-    }
-
-    // Check if target location is writable (if parent exists)
-    if let Some(parent) = target.parent() {
-        if parent.exists() {
-            // Try to create a test file to check write permissions
-            let test_file = parent.join(".dotstate_write_test");
-            if std::fs::File::create(&test_file).is_ok() {
-                let _ = std::fs::remove_file(&test_file);
-            } else {
+    // Nearest existing ancestor of the target's parent. Creating the
+    // missing levels needs a writable existing ancestor; nothing here
+    // creates anything itself.
+    let mut probe_dir = parent.to_path_buf();
+    while !probe_dir.exists() {
+        match probe_dir.parent() {
+            Some(p) => probe_dir = p.to_path_buf(),
+            None => {
                 return Ok(ValidationResult::unsafe_with(format!(
-                    "Cannot write to target location: {parent:?}"
-                )));
+                    "Cannot reach target location {target:?}: no existing parent directory"
+                )))
             }
         }
     }
 
-    Ok(ValidationResult::safe())
+    if !probe_dir.is_dir() {
+        return Ok(ValidationResult::unsafe_with(format!(
+            "Target parent cannot be created: {probe_dir:?} exists but is not a directory"
+        )));
+    }
+
+    // Probe write access with a transient file that is always removed.
+    let test_file = probe_dir.join(".dotstate_write_test");
+    if std::fs::File::create(&test_file).is_ok() {
+        let _ = std::fs::remove_file(&test_file);
+        Ok(ValidationResult::safe())
+    } else {
+        Ok(ValidationResult::unsafe_with(format!(
+            "Cannot write to target location: {probe_dir:?}"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -743,6 +760,38 @@ mod tests {
 
         assert!(directory_contains_synced_files(".nvim", &synced));
         assert!(!directory_contains_synced_files(".config", &synced));
+    }
+
+    #[test]
+    fn test_directory_contains_synced_files_no_string_prefix_confusion() {
+        // A synced file under ".config-backup" must not make adding ".config"
+        // fail: string-prefix matching counts ".config-backup/x" as inside
+        // ".config". Comparison must be per path component, like the mirror
+        // check already does.
+        let mut synced = HashSet::new();
+        synced.insert(".config-backup/x".to_string());
+
+        assert!(!directory_contains_synced_files(".config", &synced));
+
+        // A sibling sharing a longer prefix must not match either.
+        let mut synced = HashSet::new();
+        synced.insert(".config-extra/x".to_string());
+        assert!(!directory_contains_synced_files(".config", &synced));
+        assert!(!directory_contains_synced_files("config", &synced));
+
+        // A real child still matches.
+        let mut synced = HashSet::new();
+        synced.insert(".config/app/rc".to_string());
+        assert!(directory_contains_synced_files(".config", &synced));
+
+        // The leading-dot variations still match, component-wise.
+        let mut synced = HashSet::new();
+        synced.insert("nvim/init.vim".to_string());
+        assert!(directory_contains_synced_files(".nvim", &synced));
+
+        let mut synced = HashSet::new();
+        synced.insert(".nvim/init.vim".to_string());
+        assert!(directory_contains_synced_files("nvim", &synced));
     }
 
     #[test]
@@ -946,6 +995,58 @@ mod tests {
         // Should not panic, should return false (too deep)
         let result = contains_nested_git_repo(temp_dir.path()).unwrap();
         assert!(!result); // Too deep, assumes safe
+    }
+
+    #[test]
+    fn test_validate_symlink_creation_leaves_no_directories_behind() {
+        let temp_dir = TempDir::new().unwrap();
+        let original_source = temp_dir.path().join("source.txt");
+        File::create(&original_source).unwrap();
+        let symlink_source = temp_dir.path().join("repo").join("source.txt");
+
+        // Target two levels deep: neither parent level exists yet.
+        let target = temp_dir
+            .path()
+            .join("missing_parent")
+            .join("missing_grandparent")
+            .join("target");
+
+        let result = validate_symlink_creation(&original_source, &symlink_source, &target).unwrap();
+        assert!(result.is_safe);
+
+        // The validation is read-only: nothing it checked for was created.
+        assert!(
+            !temp_dir.path().join("missing_parent").exists(),
+            "a failed-or-successful validation must not leave directories behind"
+        );
+        assert!(!temp_dir.path().join(".dotstate_write_test").exists());
+    }
+
+    #[test]
+    fn test_validate_symlink_creation_unwritable_ancestor_is_unsafe() {
+        let temp_dir = TempDir::new().unwrap();
+        let original_source = temp_dir.path().join("source.txt");
+        File::create(&original_source).unwrap();
+        let symlink_source = temp_dir.path().join("repo").join("source.txt");
+
+        let ro_dir = temp_dir.path().join("ro");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        let target = ro_dir.join("sub").join("target");
+        let result = validate_symlink_creation(&original_source, &symlink_source, &target).unwrap();
+        assert!(!result.is_safe);
+
+        #[cfg(unix)]
+        {
+            // Restore so the temp dir can be cleaned up.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[test]
@@ -1365,7 +1466,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_directory_symlinks_external_file_ok() {
+    fn test_validate_directory_symlinks_external_file_flagged() {
         let temp_dir = TempDir::new().unwrap();
         let test_dir = temp_dir.path().join("test");
         std::fs::create_dir_all(&test_dir).unwrap();
@@ -1374,14 +1475,48 @@ mod tests {
         let external_file = temp_dir.path().join("external.txt");
         File::create(&external_file).unwrap();
 
-        // Create a symlink to the external file
+        // Create a symlink with a RELATIVE target pointing at it
+        let symlink = test_dir.join("external_file_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../external.txt", &symlink).unwrap();
+
+        let result = validate_directory_symlinks(&test_dir).unwrap();
+        // copy_dir_all preserves symlinks verbatim; it does NOT dereference
+        // them. A relative external file link copied into the repo would
+        // resolve against the repo directory, so it must be flagged like an
+        // external directory symlink instead of passing.
+        assert!(!result.is_safe);
+        assert!(result
+            .issues
+            .iter()
+            .any(|i| matches!(i, SymlinkIssue::External { .. })));
+    }
+
+    #[test]
+    fn test_validate_directory_symlinks_absolute_external_file_link_passes() {
+        let temp_dir = TempDir::new().unwrap();
+        let test_dir = temp_dir.path().join("test");
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        // Create an external file (not a directory)
+        let external_file = temp_dir.path().join("external.txt");
+        File::create(&external_file).unwrap();
+
+        // An ABSOLUTE symlink to it. copy_dir_all copies the link target
+        // verbatim, so the absolute path still resolves from the copied
+        // location - this must not be flagged. DotState's own home links
+        // into the repo are absolute, and folders containing them must be
+        // addable.
         let symlink = test_dir.join("external_file_link");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&external_file, &symlink).unwrap();
 
         let result = validate_directory_symlinks(&test_dir).unwrap();
-        // External symlinks to files are OK (they get dereferenced during copy)
-        assert!(result.is_safe);
+        assert!(
+            result.is_safe,
+            "an absolute external file link survives the copy, got: {:?}",
+            result.issues
+        );
     }
 
     #[test]

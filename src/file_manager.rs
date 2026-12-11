@@ -99,7 +99,11 @@ impl FileManager {
             depth += 1;
         }
 
-        if depth >= MAX_SYMLINK_DEPTH {
+        // Error only when the chain did NOT fully resolve: hitting the
+        // depth limit is fine if the last hop landed on a real path.
+        // Testing `depth >= MAX` here rejected a chain of exactly
+        // MAX_SYMLINK_DEPTH symlinks even though it resolved completely.
+        if current.is_symlink() {
             warn!(
                 "Symlink depth exceeded (max {}) for: {:?}",
                 MAX_SYMLINK_DEPTH, path
@@ -197,7 +201,6 @@ impl FileManager {
     }
 
     /// Get home directory
-    #[allow(dead_code)]
     #[must_use]
     pub fn home_dir(&self) -> &Path {
         &self.home_dir
@@ -217,10 +220,43 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .with_context(|| format!("Failed to create destination directory: {dst:?}"))?;
 
+    // Skipped symlinks are a failure, not a silent success: callers treat
+    // this as "fully copied" (backup, restore, repo add) and would report
+    // success while content is missing. The walk collects them and fails
+    // only after the whole tree is copied - aborting midway would truncate
+    // the copy, and a truncated backup then loses everything after the
+    // skipped link.
+    let mut skipped: Vec<String> = Vec::new();
+    copy_dir_inner(src, dst, &mut skipped)?;
+
+    if !skipped.is_empty() {
+        let preview: Vec<String> = skipped.iter().take(5).cloned().collect();
+        let mut message = format!(
+            "Copied {src:?} to {dst:?} but {} symlink(s) could not be preserved",
+            skipped.len()
+        );
+        if skipped.len() > preview.len() {
+            message.push_str(&format!(
+                " (showing {} of {})",
+                preview.len(),
+                skipped.len()
+            ));
+        }
+        return Err(anyhow::anyhow!("{message}: {}", preview.join("; ")));
+    }
+
+    Ok(())
+}
+
+/// Walk `src` into `dst`, recursing into subdirectories.
+///
+/// Hard IO errors propagate. Symlinks that cannot be preserved are
+/// collected into `skipped` instead of aborting the walk, so the rest of
+/// the tree still gets copied; the caller reports the skips.
+fn copy_dir_inner(src: &Path, dst: &Path, skipped: &mut Vec<String>) -> Result<()> {
     let mut files_copied = 0;
     let mut dirs_copied = 0;
     let mut symlinks_copied = 0;
-    let mut skipped = 0;
 
     for entry in fs::read_dir(src).with_context(|| format!("Failed to read directory: {src:?}"))? {
         let entry = entry?;
@@ -249,7 +285,7 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
                                 "Failed to create symlink {:?} -> {:?}: {}",
                                 dst_path, link_target, e
                             );
-                            skipped += 1;
+                            skipped.push(format!("{dst_path:?} -> {link_target:?}: {e}"));
                             continue;
                         }
                     }
@@ -268,7 +304,7 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
                                 "Failed to create symlink {:?} -> {:?}: {}",
                                 dst_path, link_target, e
                             );
-                            skipped += 1;
+                            skipped.push(format!("{dst_path:?} -> {link_target:?}: {e}"));
                             continue;
                         }
                     }
@@ -276,12 +312,14 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
                 }
                 Err(e) => {
                     warn!("Failed to read symlink target for {:?}: {}", path, e);
-                    skipped += 1;
+                    skipped.push(format!("{path:?}: {e}"));
                 }
             }
         } else if file_type.is_dir() {
             debug!("Copying subdirectory: {:?} -> {:?}", path, dst_path);
-            copy_dir_all(&path, &dst_path)?;
+            fs::create_dir_all(&dst_path)
+                .with_context(|| format!("Failed to create destination directory: {dst_path:?}"))?;
+            copy_dir_inner(&path, &dst_path, skipped)?;
             dirs_copied += 1;
         } else {
             if let Ok(metadata) = path.metadata() {
@@ -300,7 +338,12 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 
     debug!(
         "Directory copy complete: {:?} -> {:?} ({} files, {} dirs, {} symlinks, {} skipped)",
-        src, dst, files_copied, dirs_copied, symlinks_copied, skipped
+        src,
+        dst,
+        files_copied,
+        dirs_copied,
+        symlinks_copied,
+        skipped.len()
     );
 
     Ok(())
@@ -568,6 +611,127 @@ mod tests {
     }
 
     #[test]
+    fn test_copy_dir_all_fails_when_a_symlink_is_skipped() {
+        let temp_dir = TempDir::new().unwrap();
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // A real file and a symlink inside src.
+        let target = src.join("target.txt");
+        File::create(&target)
+            .unwrap()
+            .write_all(b"content")
+            .unwrap();
+        std::os::unix::fs::symlink(&target, src.join("link")).unwrap();
+
+        // Pre-create dst/link as a directory: the existing-entry cleanup
+        // uses remove_file, which cannot remove a directory, so creating
+        // the symlink fails and the entry is skipped.
+        std::fs::create_dir_all(dst.join("link")).unwrap();
+
+        let result = copy_dir_all(&src, &dst);
+        assert!(
+            result.is_err(),
+            "a skipped symlink must fail the copy, not report success"
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("link"),
+            "the error must name the skipped entry, got: {err}"
+        );
+
+        // The regular file was still copied.
+        assert!(dst.join("target.txt").exists());
+    }
+
+    #[test]
+    fn test_copy_dir_all_completes_the_walk_before_failing_on_a_nested_skip() {
+        let temp_dir = TempDir::new().unwrap();
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // The unpreservable symlink lives in a subfolder. The name sorts
+        // first, so read_dir walks it before the siblings on this
+        // filesystem: a walk that aborts at the nested failure would
+        // never reach them.
+        let sub = src.join("00_bad_sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("target.txt");
+        File::create(&target)
+            .unwrap()
+            .write_all(b"content")
+            .unwrap();
+        std::os::unix::fs::symlink(&target, sub.join("link")).unwrap();
+        // Pre-create dst/00_bad_sub/link as a directory: symlink creation
+        // fails and the entry is skipped.
+        std::fs::create_dir_all(dst.join("00_bad_sub").join("link")).unwrap();
+
+        // Many siblings after the subfolder: files and folders.
+        for i in 0..10 {
+            File::create(src.join(format!("file_{i}.txt")))
+                .unwrap()
+                .write_all(format!("sibling {i}").as_bytes())
+                .unwrap();
+        }
+        for i in 0..5 {
+            let d = src.join(format!("dir_{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            File::create(d.join("inner.txt"))
+                .unwrap()
+                .write_all(b"inner")
+                .unwrap();
+        }
+
+        let result = copy_dir_all(&src, &dst);
+        assert!(
+            result.is_err(),
+            "a skipped symlink must fail the copy, not report success"
+        );
+
+        // The walk completed before failing: every regular file exists in
+        // dst, including the siblings after the failing subfolder.
+        for i in 0..10 {
+            assert!(
+                dst.join(format!("file_{i}.txt")).exists(),
+                "file_{i}.txt is missing: the walk aborted midway"
+            );
+        }
+        for i in 0..5 {
+            assert!(
+                dst.join(format!("dir_{i}")).join("inner.txt").exists(),
+                "dir_{i}/inner.txt is missing: the walk aborted midway"
+            );
+        }
+        assert!(dst.join("00_bad_sub").join("target.txt").exists());
+    }
+
+    #[test]
+    fn test_copy_dir_all_preserves_symlinks() {
+        let temp_dir = TempDir::new().unwrap();
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let target = src.join("target.txt");
+        File::create(&target)
+            .unwrap()
+            .write_all(b"content")
+            .unwrap();
+        std::os::unix::fs::symlink(&target, src.join("link")).unwrap();
+
+        copy_dir_all(&src, &dst).unwrap();
+
+        // The symlink is preserved as a symlink pointing at the same
+        // target string, and resolves through the copy.
+        let copied_link = dst.join("link");
+        assert!(copied_link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_link(&copied_link).unwrap(), target);
+        assert_eq!(std::fs::read_to_string(&copied_link).unwrap(), "content");
+    }
+
+    #[test]
     fn test_resolve_symlink_max_depth() {
         let temp_dir = TempDir::new().unwrap();
         let fm = FileManager::new().unwrap();
@@ -590,6 +754,31 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Symlink depth exceeded"));
+    }
+
+    #[test]
+    fn test_resolve_symlink_chain_at_max_depth_resolves() {
+        let temp_dir = TempDir::new().unwrap();
+        let fm = FileManager {
+            home_dir: temp_dir.path().to_path_buf(),
+        };
+
+        // A chain of exactly MAX_SYMLINK_DEPTH (20) symlinks ending in a
+        // real file is fully resolved: the last hop lands on a non-symlink,
+        // so reaching the depth limit is not by itself an error.
+        let final_file = temp_dir.path().join("final_target");
+        File::create(&final_file).unwrap();
+
+        let mut next = final_file.clone();
+        for i in (0..20).rev() {
+            let link = temp_dir.path().join(format!("chain_link{i}"));
+            std::os::unix::fs::symlink(&next, &link).unwrap();
+            next = link;
+        }
+        // next is chain_link0 -> chain_link1 -> ... -> chain_link19 -> final_file
+
+        let resolved = fm.resolve_symlink(&next).unwrap();
+        assert_eq!(resolved, final_file);
     }
 
     #[test]
