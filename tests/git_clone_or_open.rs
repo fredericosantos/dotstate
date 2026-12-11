@@ -12,8 +12,10 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
-/// Unreachable URL: connection to 127.0.0.1:1 is refused immediately.
-const UNREACHABLE_URL: &str = "https://127.0.0.1:1/nope.git";
+/// A remote that cannot be cloned, with no network access at all (a socket,
+/// even to loopback, makes an outbound firewall prompt for every rebuilt
+/// test binary).
+const UNREACHABLE_URL: &str = "file:///nonexistent/dotstate-test/nope.git";
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
