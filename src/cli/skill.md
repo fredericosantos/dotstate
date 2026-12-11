@@ -31,7 +31,7 @@ Do not run bare `dotstate` with no arguments. That launches the interactive TUI,
 
 **Manifest.** `<storage>/.dotstate-profiles.toml` records the profiles, their parents, their files, the common files, and each profile's packages. DotState owns this file. Change it through commands, not by editing it.
 
-**Symlink tracking.** `~/.config/dotstate/symlinks.json` records every symlink DotState created. `dotstate doctor` compares it against the disk.
+**Symlink tracking.** `~/.config/dotstate/symlinks.json` records every symlink DotState created or adopted. `dotstate doctor` compares it against the disk.
 
 **Backups.** Before DotState replaces a real file with a symlink, it copies the original to `~/.dotstate-backups/<timestamp>/`. This is the recovery source if a storage file is lost.
 
