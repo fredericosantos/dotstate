@@ -973,10 +973,19 @@ impl SymlinkManager {
         };
 
         if !restored {
-            warn!(
-                "Could not restore {:?}: repo file doesn't exist, has errors, or no backup available",
-                tracked.target
-            );
+            let reason = "repo file doesn't exist, has errors, or no backup available";
+            warn!("Could not restore {:?}: {reason}", tracked.target);
+            // The symlink is gone but no real file replaced it. Report this as
+            // a failure so callers never present the data loss as a restore.
+            return Ok(SymlinkOperation {
+                source: tracked.source.clone(),
+                target: tracked.target.clone(),
+                backup: tracked.backup.clone(),
+                status: OperationStatus::Failed(format!(
+                    "symlink removed but the file was not restored: {reason}"
+                )),
+                timestamp,
+            });
         }
 
         Ok(SymlinkOperation {

@@ -14,12 +14,8 @@ pub fn cmd_list(verbose: bool) -> Result<()> {
 
     let config = Config::load_or_create(&config_path).context("Failed to load configuration")?;
 
-    if !config.profile_activated {
-        eprintln!("⚠️  Profile is not activated. Please activate your profile first:");
-        eprintln!("   dotstate activate");
-        eprintln!("\n   This ensures your symlinks are active before listing files.");
-        std::process::exit(1);
-    }
+    // No activation precondition: listing only reads the manifest, so it also
+    // works after `deactivate` (skill.md lists it as an inspection command).
 
     // Get manifest
     let manifest = crate::utils::ProfileManifest::load_or_backfill(&config.repo_path)
@@ -413,6 +409,20 @@ pub fn cmd_move(
 
     let change = SyncService::move_file(config, path, &from, to, &dedupe, config.backup_enabled)?;
     let still_tracked = still_tracking_after(config, path, &change)?;
+
+    // A file moved into the active profile joins config.custom_files (the TUI
+    // file browser's custom-file list), the way add does. Moving out keeps the
+    // entry, the way remove does: the list persists after unsync.
+    if to == config.active_profile
+        && SyncService::is_custom_file(path)
+        && !config.custom_files.iter().any(|f| f == path)
+    {
+        let mut config =
+            Config::load_or_create(&ctx.config_path).context("Failed to load configuration")?;
+        config.custom_files.push(path.to_string());
+        config.save(&ctx.config_path)?;
+    }
+
     println!(
         "✅ Moved {path} from {} to {}; {}",
         layer_label(&from),
