@@ -424,6 +424,17 @@ impl SyncService {
         let source = repo_path.join(from).join(relative_path);
         let dest = repo_path.join(to).join(relative_path);
 
+        // Bail before the manifest is touched when the stored copy is gone:
+        // moving the entry to a copy that exists nowhere would leave the file
+        // untracked and the home link broken, exactly like restore_home
+        // refuses. Nothing was changed.
+        if source.symlink_metadata().is_err() {
+            anyhow::bail!(
+                "Cannot move ~/{relative_path}: the stored copy {} is missing. Nothing was changed",
+                source.display()
+            );
+        }
+
         manifest
             .layer_files_mut(from)?
             .retain(|f| f != relative_path);
@@ -438,14 +449,12 @@ impl SyncService {
             Self::restore_home(config, relative_path, &source, b)?;
         }
 
-        if source.symlink_metadata().is_ok() {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).context("Failed to create directory")?;
-            }
-            // Same repository, so a rename never crosses a filesystem.
-            std::fs::rename(&source, &dest)
-                .with_context(|| format!("Failed to move {source:?} to {dest:?}"))?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).context("Failed to create directory")?;
         }
+        // Same repository, so a rename never crosses a filesystem.
+        std::fs::rename(&source, &dest)
+            .with_context(|| format!("Failed to move {source:?} to {dest:?}"))?;
         manifest.save(repo_path)?;
 
         let mut change = if leaving.is_some() {

@@ -547,3 +547,20 @@ fn move_backs_up_a_hand_replaced_home_file_when_backup_enabled() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn move_refuses_when_the_stored_copy_is_missing() -> Result<()> {
+    let (env, config) = env()?;
+    // Tracked in the manifest, but the stored copy is gone (e.g. deleted by
+    // hand). Moving must not save the manifest: the entry would end up
+    // pointing at a copy that exists nowhere.
+    seed(&env, "macbook-pro", ".miss", "x")?;
+    fs::remove_file(env.profile_file_path("macbook-pro", ".miss"))?;
+
+    let err =
+        SyncService::move_file(&config, ".miss", "macbook-pro", "common", &[], false).unwrap_err();
+    assert!(err.to_string().contains("missing"), "{err}");
+    assert_eq!(listed_in(&env, ".miss")?, ["macbook-pro"]);
+    assert!(!stored(&env, "common", ".miss"));
+    Ok(())
+}
