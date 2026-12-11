@@ -40,6 +40,49 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
     report.results.iter().find(|r| r.check_name == check_name)
 }
 
+/// Finding 14: a missing symlink must be reported once, with one remedy.
+/// The orphan check ("Clean up missing symlinks") and the validity check
+/// ("Re-activate profile") fired on the same condition with opposite
+/// advice. Re-activation is the owner: it rebuilds the state the manifest
+/// expects, while cleaning tracking alone leaves the coverage check
+/// advising re-activation anyway.
+#[test]
+fn doctor_reports_missing_symlink_once_with_one_remedy() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_synced_file("work", ".zshrc", "stored content")
+        .with_env_override()
+        .build()?;
+
+    // Lose the symlink: the tracking entry stays, nothing sits at the path.
+    std::fs::remove_file(env.home_path(".zshrc"))?;
+
+    let config = doctor_config(&env, "work", false);
+    let report = run_doctor(config, true)?;
+
+    // The orphan duplicate is gone ...
+    assert!(
+        result_for(&report, "orphaned").is_none(),
+        "the missing-symlink condition must have a single owner"
+    );
+
+    // ... and the validity check owns it, repaired by re-activation.
+    let broken = result_for(&report, "broken").expect("the missing symlink must still be reported");
+    assert_eq!(broken.status, ValidationStatus::Pass);
+    assert!(
+        broken.message.starts_with("Fixed:"),
+        "got: {}",
+        broken.message
+    );
+
+    // The link is back and still tracked.
+    env.assert_symlink_points_to(".zshrc", &env.profile_file_path("work", ".zshrc"));
+    env.assert_file_tracked(".zshrc");
+
+    Ok(())
+}
+
 /// Finding 11: a repo whose only remote is named something other than
 /// "origin" must still produce a `git_remote` result, not vanish.
 #[test]

@@ -1285,36 +1285,11 @@ impl Doctor {
             start,
         );
 
-        // Check for orphaned tracking entries
-        let start = Instant::now();
-        let mut orphaned = 0;
-        for tracked in &symlink_mgr.tracking.symlinks {
-            if !tracked.target.exists() && tracked.target.symlink_metadata().is_err() {
-                orphaned += 1;
-            }
-        }
-
-        if orphaned > 0 {
-            self.add_result(
-                "Symlinks",
-                "orphaned",
-                &format!("{orphaned} tracked symlinks missing from disk"),
-                ValidationStatus::Warning,
-                Some("Clean up missing symlinks"),
-                None,
-                start,
-            );
-        } else {
-            self.add_result(
-                "Symlinks",
-                "orphaned",
-                "All tracked symlinks exist on disk",
-                ValidationStatus::Pass,
-                None,
-                None,
-                start,
-            );
-        }
+        // Missing tracked targets are owned by the validity check
+        // (classify_symlink -> Missing -> "Re-activate profile"): it
+        // rebuilds the state the manifest expects. A second report here
+        // with "Clean up missing symlinks" gave the same condition two
+        // opposite remedies in one run.
 
         // Check for untracked expected files
         self.check_untracked_files(&symlink_mgr)?;
@@ -1967,15 +1942,6 @@ impl Doctor {
                     return Ok(true);
                 }
                 symlink_mgr.tracking.active_profile = self.config.active_profile.clone();
-                symlink_mgr.save_tracking()?;
-                Ok(true)
-            }
-            "Clean up missing symlinks" => {
-                let mut symlink_mgr = SymlinkManager::new(self.config.repo_path.clone())?;
-                symlink_mgr
-                    .tracking
-                    .symlinks
-                    .retain(|s| s.target.exists() || s.target.symlink_metadata().is_ok());
                 symlink_mgr.save_tracking()?;
                 Ok(true)
             }
