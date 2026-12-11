@@ -1711,4 +1711,105 @@ mod tests {
             "{msg}"
         );
     }
+
+    // ---- area-3 F3: the move wrappers enforce the name-uniqueness rule ----
+    // Kept alongside the #16 move tests: they passed unchanged against #16's
+    // implementation during the merge resolution.
+
+    fn package_index_in(repo: &Path, profile: &str, name: &str) -> usize {
+        let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        manifest
+            .profiles
+            .iter()
+            .find(|p| p.name == profile)
+            .unwrap()
+            .packages
+            .iter()
+            .position(|p| p.name == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_move_to_common_rejected_when_other_profile_defines_the_name() {
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        // `other` and `work` both define git; common is empty. Moving work's
+        // git to common would make it visible to `other` as a second entry.
+        PackageService::add_package(repo, "other", make_test_package("git")).unwrap();
+        PackageService::add_package(repo, "work", make_test_package("git")).unwrap();
+        let index = package_index_in(repo, "work", "git");
+
+        let msg = err_text(PackageService::move_package_to_common(repo, "work", index));
+        assert!(msg.contains("already defined"), "{msg}");
+        // Nothing moved: both sides keep their entry.
+        assert_eq!(PackageService::get_packages(repo, "work").unwrap().len(), 1);
+        assert!(PackageService::get_packages(repo, "other")
+            .unwrap()
+            .iter()
+            .any(|p| p.name == "git"));
+        assert!(PackageService::get_common_packages(repo)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_move_to_common_allowed_when_only_source_profile_defines_the_name() {
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        PackageService::add_package(repo, "work", make_test_package("git")).unwrap();
+        let index = package_index_in(repo, "work", "git");
+
+        // The source profile's own copy moves away, so it cannot clash with itself.
+        PackageService::move_package_to_common(repo, "work", index).unwrap();
+
+        assert_eq!(PackageService::get_common_packages(repo).unwrap().len(), 1);
+        assert!(PackageService::get_packages(repo, "work")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_move_from_common_rejected_when_inherited_name_clashes_with_different_manager() {
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        // Hand-built state the add paths would refuse: base defines git/brew
+        // while common holds git/apt.
+        let mut manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        manifest
+            .profiles
+            .iter_mut()
+            .find(|p| p.name == "base")
+            .unwrap()
+            .packages
+            .push(make_pkg_with("git", PackageManager::Brew));
+        manifest
+            .common
+            .packages
+            .push(make_pkg_with("git", PackageManager::Apt));
+        manifest.save(repo).unwrap();
+
+        // Moving git/apt from common into `work` would leave work resolving
+        // both entries (same name, different manager).
+        let msg = err_text(PackageService::move_package_from_common(repo, "work", 0));
+        assert!(msg.contains("inherited from 'base'"), "{msg}");
+        // Nothing moved.
+        assert_eq!(PackageService::get_common_packages(repo).unwrap().len(), 1);
+        assert!(PackageService::get_packages(repo, "work")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_move_from_common_allowed_when_name_is_unique() {
+        let dir = repo_with_chain();
+        let repo = dir.path();
+        PackageService::add_common_package(repo, make_test_package("git")).unwrap();
+
+        PackageService::move_package_from_common(repo, "work", 0).unwrap();
+
+        assert!(PackageService::get_common_packages(repo)
+            .unwrap()
+            .is_empty());
+        assert_eq!(PackageService::get_packages(repo, "work").unwrap().len(), 1);
+    }
 }

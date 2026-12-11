@@ -579,6 +579,17 @@ impl ManageProfilesScreen {
                     Span::styled(row.prefix(glyphs), Style::default().fg(t.text_muted)),
                     Span::styled(profile.name.clone(), name_style),
                     Span::styled(format!("  {meta}"), Style::default().fg(t.text_muted)),
+                    // Flag profiles whose inheritance chain cannot resolve: the
+                    // tree draws a missing parent as a root, but list/activate/switch
+                    // reject them until the `inherits` entry is fixed.
+                    Span::styled(
+                        if row.broken_inheritance {
+                            format!("  {} broken inheritance", icons.warning())
+                        } else {
+                            String::new()
+                        },
+                        Style::default().fg(t.warning),
+                    ),
                 ]))
             })
             .collect();

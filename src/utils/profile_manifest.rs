@@ -1,3 +1,4 @@
+use crate::utils::profile_validation::validate_profile_name;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -100,9 +101,6 @@ pub struct CommonSection {
     #[serde(default)]
     pub packages: Vec<Package>,
 }
-
-/// Reserved profile names that cannot be used
-pub const RESERVED_PROFILE_NAMES: &[&str] = &["common"];
 
 /// Minimal view of the manifest used to read only the schema version.
 #[derive(Deserialize)]
@@ -242,8 +240,20 @@ impl ProfileManifest {
                                 manifest.common.synced_files = common_files;
                             }
                         } else {
-                            // This looks like a profile folder
-                            manifest.add_profile(name.to_string(), None);
+                            // This looks like a profile folder. Admit it only if the
+                            // create path would accept the name too, so backfilled
+                            // manifests never hold names `validate_profile_name`
+                            // rejects (reserved words, spaces, >50 chars, ...).
+                            let existing: Vec<String> =
+                                manifest.profiles.iter().map(|p| p.name.clone()).collect();
+                            match validate_profile_name(name, &existing) {
+                                Ok(()) => manifest.add_profile(name.to_string(), None),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Skipping folder '{name}' during manifest backfill: {e}"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -398,10 +408,28 @@ impl ProfileManifest {
 
     // get_synced_files method removed - access synced_files directly from ProfileInfo
 
-    /// Remove a profile from the manifest
+    /// Remove a profile from the manifest.
+    ///
+    /// Children of the removed profile are re-pointed at the removed profile's
+    /// own parent (or become roots when it had none), so `inherits` never
+    /// dangles — the same consistency `rename_profile` maintains. In a
+    /// manifest without cycles this keeps inheritance resolution valid.
     pub fn remove_profile(&mut self, name: &str) -> bool {
         let initial_len = self.profiles.len();
+        let removed_parent = self
+            .profiles
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.inherits.clone());
         self.profiles.retain(|p| p.name != name);
+        if self.profiles.len() < initial_len {
+            // Update any inherits references pointing at the removed profile.
+            for profile in &mut self.profiles {
+                if profile.inherits.as_deref() == Some(name) {
+                    profile.inherits = removed_parent.clone();
+                }
+            }
+        }
         self.profiles.len() < initial_len
     }
 
@@ -440,13 +468,8 @@ impl ProfileManifest {
         self.profiles.iter().any(|p| p.name == name)
     }
 
-    /// Check if a name is reserved and cannot be used as a profile name
-    #[must_use]
-    pub fn is_reserved_name(name: &str) -> bool {
-        RESERVED_PROFILE_NAMES.contains(&name.to_lowercase().as_str())
-    }
-
     /// Add a file to the common section
+    #[allow(dead_code)] // Live common-file paths use layer_files_mut; kept as public API
     pub fn add_common_file(&mut self, relative_path: &str) {
         let path = relative_path.to_string();
         if !self.common.synced_files.contains(&path) {
@@ -456,6 +479,7 @@ impl ProfileManifest {
     }
 
     /// Remove a file from the common section
+    #[allow(dead_code)] // Live common-file paths use layer_files_mut; kept as public API
     pub fn remove_common_file(&mut self, relative_path: &str) -> bool {
         let initial_len = self.common.synced_files.len();
         self.common.synced_files.retain(|f| f != relative_path);
@@ -783,6 +807,7 @@ impl ProfileManifest {
 
     /// Remove a package from the common section by name.
     /// Returns true if the package was found and removed.
+    #[allow(dead_code)] // Live common-package paths use direct field access; kept as public API
     pub fn remove_common_package(&mut self, name: &str) -> bool {
         let initial_len = self.common.packages.len();
         self.common.packages.retain(|p| p.name != name);
@@ -790,12 +815,14 @@ impl ProfileManifest {
     }
 
     /// Get all common packages.
+    #[allow(dead_code)] // Live common-package paths use direct field access; kept as public API
     #[must_use]
     pub fn get_common_packages(&self) -> &[Package] {
         &self.common.packages
     }
 
     /// Check if a package with the given name exists in the common section.
+    #[allow(dead_code)] // Live common-package paths use direct field access; kept as public API
     #[must_use]
     pub fn is_common_package(&self, name: &str) -> bool {
         self.common.packages.iter().any(|p| p.name == name)
@@ -913,12 +940,31 @@ mod tests {
     }
 
     #[test]
-    fn test_reserved_names() {
-        assert!(ProfileManifest::is_reserved_name("common"));
-        assert!(ProfileManifest::is_reserved_name("Common"));
-        assert!(ProfileManifest::is_reserved_name("COMMON"));
-        assert!(!ProfileManifest::is_reserved_name("work"));
-        assert!(!ProfileManifest::is_reserved_name("personal"));
+    fn test_backfill_skips_names_validation_rejects() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path();
+
+        // One valid profile folder plus folders whose names
+        // `validate_profile_name` rejects: reserved names and a space.
+        for name in ["valid_profile", "backup", "build", "my folder"] {
+            let dir = repo_path.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".file"), "content").unwrap();
+        }
+        // The common folder must still be backfilled as common files.
+        let common = repo_path.join("common");
+        std::fs::create_dir_all(&common).unwrap();
+        std::fs::write(common.join(".gitconfig"), "content").unwrap();
+
+        let manifest = ProfileManifest::backfill_from_repo(repo_path).unwrap();
+        let mut names: Vec<&str> = manifest.profiles.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec!["valid_profile"],
+            "backfill must only admit names the create path would accept"
+        );
+        assert!(manifest.is_common_file(".gitconfig"));
     }
 
     #[test]
@@ -961,7 +1007,7 @@ synced_files = [".zshrc"]
 "#;
         std::fs::write(ProfileManifest::manifest_path(repo_path), v0_manifest).unwrap();
 
-        // Load should auto-migrate to current version (v0 -> v1 -> v2)
+        // Load should auto-migrate to current version (v0 -> v1 -> v2 -> v3)
         let loaded = ProfileManifest::load(repo_path).unwrap();
         assert_eq!(loaded.version, CURRENT_VERSION);
         assert!(loaded.is_common_file(".gitconfig"));
@@ -1375,6 +1421,44 @@ synced_files = [".zshrc"]
         assert!(children.contains(&"child2".to_string()));
 
         assert!(manifest.get_inheriting_profiles("standalone").is_empty());
+    }
+
+    #[test]
+    fn test_remove_profile_reparents_children_to_grandparent() {
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("root".to_string(), None);
+        manifest.add_profile_with_inherits("mid".to_string(), None, Some("root".to_string()));
+        manifest.add_profile_with_inherits("leaf".to_string(), None, Some("mid".to_string()));
+
+        assert!(manifest.remove_profile("mid"));
+
+        // The graph stays consistent: leaf inherits from mid's parent, so
+        // inheritance resolution keeps working.
+        let leaf = manifest.profiles.iter().find(|p| p.name == "leaf").unwrap();
+        assert_eq!(leaf.inherits.as_deref(), Some("root"));
+        let chain = manifest.inheritance_chain("leaf").unwrap();
+        assert_eq!(chain, vec!["leaf", "root"]);
+        manifest.validate_inheritance().unwrap();
+    }
+
+    #[test]
+    fn test_remove_root_profile_makes_children_roots() {
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("root".to_string(), None);
+        manifest.add_profile_with_inherits("child".to_string(), None, Some("root".to_string()));
+
+        assert!(manifest.remove_profile("root"));
+
+        // The removed profile had no parent, so the child becomes a root
+        // instead of pointing at a profile that no longer exists.
+        let child = manifest
+            .profiles
+            .iter()
+            .find(|p| p.name == "child")
+            .unwrap();
+        assert_eq!(child.inherits, None);
+        manifest.inheritance_chain("child").unwrap();
+        manifest.validate_inheritance().unwrap();
     }
 
     #[test]

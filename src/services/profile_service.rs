@@ -1095,4 +1095,44 @@ mod tests {
             repo.join("renamed").join(".config").join("file")
         );
     }
+
+    // ---- area-3 F5: create_profile validates the inherits target ----
+    // Kept alongside the #16 create_profile tests: they passed unchanged
+    // against #16's implementation during the merge resolution. The
+    // self-parent case is covered by #16's cycle check ("appears twice in
+    // chain"), not by a dedicated test here.
+
+    #[test]
+    fn test_create_profile_rejects_dangling_parent() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+
+        let result =
+            ProfileService::create_profile(repo, "child", None, Some("ghost".to_string()), None);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("ghost"), "{msg}");
+        // Refused before touching the filesystem.
+        assert!(!repo.join("child").exists());
+        assert!(!ProfileManifest::manifest_path(repo).exists());
+    }
+
+    #[test]
+    fn test_create_profile_with_valid_parent_works() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+
+        ProfileService::create_profile(repo, "base", None, None, None).unwrap();
+        ProfileService::create_profile(repo, "child", None, Some("base".to_string()), None)
+            .unwrap();
+
+        let manifest = ProfileManifest::load(repo).unwrap();
+        let child = manifest
+            .profiles
+            .iter()
+            .find(|p| p.name == "child")
+            .unwrap();
+        assert_eq!(child.inherits.as_deref(), Some("base"));
+        manifest.validate_inheritance().unwrap();
+    }
 }

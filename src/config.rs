@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 
 /// Current version of the config file format.
 /// Increment this when making breaking changes to the schema.
+///
+/// A build refuses to load a config whose version is newer than this value
+/// (see `load_or_create`), because serde would silently drop any fields it
+/// does not know about on the next save.
 const CURRENT_VERSION: u32 = 1;
 
 /// Repository setup mode
@@ -69,7 +73,7 @@ pub struct Config {
     #[serde(default = "default_backup_enabled")]
     pub backup_enabled: bool,
     /// Whether the active profile is currently activated (symlinks created)
-    #[serde(default)]
+    #[serde(default = "default_profile_activated")]
     pub profile_activated: bool,
     /// Custom file paths that the user has added (persists even if removed from sync)
     #[serde(default)]
@@ -77,10 +81,15 @@ pub struct Config {
     /// Update check configuration
     #[serde(default)]
     pub updates: UpdateConfig,
-    /// Color theme: "dark", "light", or "nocolor" (default: dark)
+    /// Color theme (default: "dark"). Any value `ThemeType::from_str` accepts;
+    /// see `ThemeType::all()` / `ThemeType::to_config_string` for the full list
+    /// (dark, light, midnight, solarized-dark/light, gruvbox-dark/light,
+    /// catppuccin-mocha/latte, tokyonight-dark/light, nocolor).
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// Icon set: "nerd", "unicode", or "ascii" (default: auto-detect)
+    /// Icon set (default: "auto" = auto-detect). "auto", "nerd" (aliases
+    /// "nerdfont"/"nerdfonts"), "unicode", "emoji", or "ascii" (alias "plain");
+    /// see `Config::get_icon_set`.
     #[serde(default = "default_icon_set")]
     pub icon_set: String,
     /// Keymap configuration (preset and overrides)
@@ -127,6 +136,14 @@ fn default_backup_enabled() -> bool {
     true
 }
 
+/// A config that says nothing about activation comes from a version before
+/// deactivation existed, when the symlinks were always live, and the TUI
+/// setup path never sets the flag even though adding files creates links.
+/// Treat it as activated. Keep this in sync with the `Default` impl below.
+fn default_profile_activated() -> bool {
+    true
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -135,7 +152,7 @@ impl Default for Config {
             github: None,
             active_profile: String::new(),
             backup_enabled: true,
-            profile_activated: true,
+            profile_activated: default_profile_activated(),
             repo_path: dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".config")
@@ -156,6 +173,8 @@ impl Config {
     /// Load configuration from file or create default
     /// If config doesn't exist, attempts to discover profiles from the repo manifest
     /// Automatically migrates old config versions to the current version.
+    /// Fails if the file was written by a newer build (version > current), so
+    /// a later save cannot silently drop unknown fields.
     pub fn load_or_create(config_path: &Path) -> Result<Self> {
         if config_path.exists() {
             tracing::debug!("Loading config from: {:?}", config_path);
@@ -163,6 +182,17 @@ impl Config {
                 .with_context(|| format!("Failed to read config file: {config_path:?}"))?;
             let mut config: Config =
                 toml::from_str(&content).with_context(|| "Failed to parse config file")?;
+
+            // Refuse configs written by a newer build: loading them would drop
+            // unknown fields on the next save. Mirrors ProfileManifest::load.
+            if config.version > CURRENT_VERSION {
+                anyhow::bail!(
+                    "Config file {config_path:?} has version {}, but this build of DotState \
+                     only supports up to version {CURRENT_VERSION}. It was written by a newer \
+                     DotState; saving would silently drop data. Upgrade DotState to continue.",
+                    config.version
+                );
+            }
 
             // Migrate if needed
             if config.version < CURRENT_VERSION {
@@ -615,5 +645,76 @@ custom_files = []
     fn test_new_config_has_current_version() {
         let config = Config::default();
         assert_eq!(config.version, 1);
+    }
+
+    #[test]
+    fn test_newer_config_version_is_rejected_and_not_overwritten() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.toml");
+        let repo_path = temp_dir.path().join("repo");
+
+        // A config written by a future build: newer version plus a field this
+        // build does not know.
+        let newer = format!(
+            r#"
+version = {}
+active_profile = "test"
+repo_path = "{}"
+future_field = "keep me"
+"#,
+            CURRENT_VERSION + 1,
+            repo_path.display()
+        );
+        std::fs::write(&config_path, &newer).unwrap();
+
+        // Load must refuse with a clear error...
+        let err = Config::load_or_create(&config_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("newer DotState"), "unexpected error: {err}");
+
+        // ...and leave the file untouched (no save may drop the unknown field).
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), newer);
+    }
+
+    #[test]
+    fn test_profile_activated_defaults_all_agree() {
+        // A config that says nothing about activation comes from a version
+        // before deactivation existed, when the symlinks were always live, so
+        // every default for this field must be `true`: the serde default,
+        // `Default`, and what a brand-new config file persists.
+        assert!(
+            Config::default().profile_activated,
+            "Default impl must claim activation"
+        );
+
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path().join("repo");
+
+        // A config file that omits the field loads activated...
+        let config_path = temp_dir.path().join("config.toml");
+        let partial = format!(
+            r#"
+active_profile = ""
+repo_path = "{}"
+"#,
+            repo_path.display()
+        );
+        std::fs::write(&config_path, &partial).unwrap();
+        let loaded = Config::load_or_create(&config_path).unwrap();
+        assert!(loaded.profile_activated, "missing field must load as true");
+
+        // ...and so does the value persisted for a fresh config.
+        let fresh_path = temp_dir.path().join("fresh.toml");
+        let fresh = Config {
+            repo_path,
+            ..Default::default()
+        };
+        fresh.save(&fresh_path).unwrap();
+        let reloaded = Config::load_or_create(&fresh_path).unwrap();
+        assert!(
+            reloaded.profile_activated,
+            "a fresh config file must claim activation"
+        );
     }
 }
