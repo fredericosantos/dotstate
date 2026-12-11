@@ -287,6 +287,20 @@ impl GitService {
             }
         };
 
+        // Sync needs an 'origin' remote: without one the pull/push below
+        // would fail mid-sync with a confusing error. Report the
+        // misconfiguration up front, before any commit is made.
+        if !git_mgr.has_remote("origin") {
+            return SyncResult {
+                success: false,
+                message: format!(
+                    "Error: No 'origin' remote configured for {repo_path:?}.\n\n\
+                     Add one with: git remote add origin <url>"
+                ),
+                pulled_count: None,
+            };
+        }
+
         let branch = git_mgr
             .get_current_branch()
             .unwrap_or_else(|| config.default_branch.clone());

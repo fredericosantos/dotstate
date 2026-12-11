@@ -63,6 +63,46 @@ fn run_sync(env: &TestEnv) -> (bool, String) {
     )
 }
 
+/// Sync without an `origin` remote must refuse up front, instead of
+/// committing the changes and failing at pull with "Remote 'origin' not
+/// found".
+#[test]
+fn cli_sync_refuses_without_origin_remote() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("default")
+        .with_activated_profile("default")
+        .with_synced_file("default", ".testrc", "original\n")
+        .with_git()
+        .build()?;
+
+    // Repo with no origin remote and an uncommitted change.
+    std::fs::write(env.repo_file_path("default/.new.txt"), "new\n")?;
+
+    let (success, output) = run_sync(&env);
+
+    assert!(
+        !success,
+        "sync must refuse without an origin remote: {output}"
+    );
+    assert!(
+        output.contains("No 'origin' remote"),
+        "sync must report the misconfigured repo up front, not fail \
+         mid-sync after committing: {output}"
+    );
+
+    // No commit may have been created.
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&env.repo_path)
+        .output()
+        .expect("git should run");
+    assert!(
+        !head.status.success(),
+        "sync must not commit when the origin remote is missing"
+    );
+    Ok(())
+}
+
 /// A missing repo path must not be initialised into a stray empty repo:
 /// sync refuses instead (matching `GitService::sync`).
 #[test]

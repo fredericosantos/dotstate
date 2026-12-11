@@ -36,6 +36,16 @@ pub fn execute(message: Option<String>) -> Result<()> {
 
     let git_mgr = GitManager::open_or_init(repo_path).context("Failed to open repository")?;
 
+    // Sync needs an 'origin' remote: without one the pull/push below would
+    // fail mid-sync with a confusing error. Report the misconfiguration up
+    // front, before any commit is made (matching `GitService::sync`).
+    if !git_mgr.has_remote("origin") {
+        anyhow::bail!(
+            "No 'origin' remote configured for {repo_path:?}\n\n\
+             Add one with: git remote add origin <url>"
+        );
+    }
+
     let branch = git_mgr
         .get_current_branch()
         .unwrap_or_else(|| config.default_branch.clone());
