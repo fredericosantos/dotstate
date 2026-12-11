@@ -40,6 +40,50 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
     report.results.iter().find(|r| r.check_name == check_name)
 }
 
+/// Finding 5: the "Rebuild manifest" fix is offered exactly when loading
+/// the manifest failed, but `load_or_backfill` re-runs the same failing
+/// `load` and rebuilds nothing. The fix must move the corrupt file aside
+/// (kept, never deleted) and rebuild from the repo folders.
+#[test]
+fn doctor_fix_rebuild_manifest_replaces_corrupt_file_and_keeps_copy() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_synced_file("work", ".zshrc", "stored content")
+        .with_env_override()
+        .build()?;
+
+    // Corrupt the manifest: garbage that cannot be parsed.
+    let manifest_path = env.repo_path.join(".dotstate-profiles.toml");
+    let garbage = "this is = = not valid toml {{{";
+    std::fs::write(&manifest_path, garbage)?;
+
+    let config = doctor_config(&env, "work", false);
+    let report = run_doctor(config, true)?;
+
+    // A fresh, parseable manifest exists and knows the profile from the
+    // repo folders.
+    let manifest = env.load_manifest()?;
+    assert!(
+        manifest.profiles.iter().any(|p| p.name == "work"),
+        "rebuilt manifest must contain the 'work' profile scanned from the repo"
+    );
+
+    // The corrupt file was moved aside, not deleted.
+    let aside = manifest_path.with_extension("toml.corrupt");
+    assert_eq!(
+        std::fs::read_to_string(&aside)?,
+        garbage,
+        "the corrupt manifest must be moved aside, not deleted"
+    );
+
+    // The manifest check was repaired: no errors remain.
+    assert_eq!(report.summary.errors, 0);
+    assert!(report.summary.fixed >= 1);
+
+    Ok(())
+}
+
 /// Finding 4: a successful fix must clear the issue it repaired, so the
 /// summary, verdict and exit code stop reporting it. Here a real file sits
 /// where a tracked symlink belongs (an Error); the fix recreates the link.

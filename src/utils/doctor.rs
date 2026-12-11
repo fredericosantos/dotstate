@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::style::{Attribute, Color, Stylize};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -1824,8 +1824,19 @@ impl Doctor {
                 }
             }
             "Rebuild manifest" => {
-                // Re-scan filesystem and rebuild manifest
-                let _ = ProfileManifest::load_or_backfill(&self.config.repo_path)?;
+                // This fix is offered exactly when `load` failed (the file
+                // exists but cannot be read or parsed), so `load_or_backfill`
+                // would just repeat the same failure. Move the broken file
+                // aside - never delete it, the user may want to recover it -
+                // then rebuild from the repo folders.
+                let manifest_path = ProfileManifest::manifest_path(&self.config.repo_path);
+                if manifest_path.exists() {
+                    let aside = manifest_path.with_extension("toml.corrupt");
+                    fs::rename(&manifest_path, &aside)
+                        .context("Failed to move the corrupt manifest aside")?;
+                }
+                let manifest = ProfileManifest::backfill_from_repo(&self.config.repo_path)?;
+                manifest.save(&self.config.repo_path)?;
                 Ok(true)
             }
             _ => Ok(false),
