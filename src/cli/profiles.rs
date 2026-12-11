@@ -327,43 +327,47 @@ pub fn cmd_deactivate() -> Result<()> {
     let operations = symlink_mgr.deactivate_profile_with_restore(&config.active_profile, true)?;
 
     // Report results
-    // Count Success and Skipped as successful (Skipped = symlink already gone or not our symlink)
-    let success_count = operations
+    // Only real restorations count as restored: Success = the file was put
+    // back. Failed = the symlink was removed but nothing replaced it; that is
+    // data loss and must be reported, never presented as a restore.
+    let restored_count = operations
         .iter()
-        .filter(|op| {
-            matches!(
-                op.status,
-                OperationStatus::Success | OperationStatus::Skipped(_)
-            )
-        })
+        .filter(|op| matches!(op.status, OperationStatus::Success))
         .count();
-    let failed_count = operations.len() - success_count;
+    let failed_ops: Vec<_> = operations
+        .iter()
+        .filter(|op| matches!(op.status, OperationStatus::Failed(_)))
+        .collect();
+
+    // The symlinks are gone and tracking is cleared either way, so the
+    // profile is deactivated even when a restore failed.
+    if !operations.is_empty() {
+        config.profile_activated = false;
+        config
+            .save(&config_path)
+            .context("Failed to save configuration")?;
+    }
 
     if operations.is_empty() {
         println!(
             "{} No symlinks were tracked. Nothing to deactivate.",
             icons.info()
         );
-    } else if failed_count > 0 {
+    } else if !failed_ops.is_empty() {
         eprintln!(
-            "{} Deactivated {success_count} files, {failed_count} failed",
-            icons.warning()
+            "{} Deactivated dotstate, but {} file(s) could not be restored",
+            icons.warning(),
+            failed_ops.len()
         );
-        for op in &operations {
+        for op in failed_ops {
             if let OperationStatus::Failed(msg) = &op.status {
                 eprintln!("   {} {}: {}", icons.error(), op.target.display(), msg);
             }
         }
         std::process::exit(1);
     } else {
-        // Mark as deactivated in config
-        config.profile_activated = false;
-        config
-            .save(&config_path)
-            .context("Failed to save configuration")?;
-
         println!("{} Successfully deactivated dotstate", icons.success());
-        println!("   {success_count} files restored");
+        println!("   {restored_count} files restored");
         println!(
             "{} Dotstate is now deactivated. Use 'dotstate activate' to reactivate.",
             icons.lightbulb()
