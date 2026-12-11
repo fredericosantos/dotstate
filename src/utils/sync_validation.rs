@@ -496,9 +496,10 @@ fn validate_single_symlink(
     // Check 3: Does the symlink point outside the root directory?
     if !canonical_target.starts_with(root_dir) {
         // copy_dir_all preserves symlinks verbatim - it never dereferences
-        // them - so an external target leaves the synced set: a relative
-        // file target would resolve against the repo directory after the
-        // copy and dangle. Flag files like directories.
+        // them. An absolute target keeps resolving from the copied
+        // location, so only a relative file target breaks: it would
+        // resolve against the repo directory after the copy and dangle.
+        // Flag those files like external directory symlinks.
         if canonical_target.is_dir() {
             // Check 4: Is it a large directory?
             match calculate_directory_size(&canonical_target) {
@@ -525,7 +526,7 @@ fn validate_single_symlink(
                     });
                 }
             }
-        } else {
+        } else if target.is_relative() {
             issues.push(SymlinkIssue::External {
                 symlink_path: symlink_path.to_path_buf(),
                 target_path: canonical_target,
@@ -1474,10 +1475,10 @@ mod tests {
         let external_file = temp_dir.path().join("external.txt");
         File::create(&external_file).unwrap();
 
-        // Create a symlink to the external file
+        // Create a symlink with a RELATIVE target pointing at it
         let symlink = test_dir.join("external_file_link");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&external_file, &symlink).unwrap();
+        std::os::unix::fs::symlink("../external.txt", &symlink).unwrap();
 
         let result = validate_directory_symlinks(&test_dir).unwrap();
         // copy_dir_all preserves symlinks verbatim; it does NOT dereference
@@ -1489,6 +1490,33 @@ mod tests {
             .issues
             .iter()
             .any(|i| matches!(i, SymlinkIssue::External { .. })));
+    }
+
+    #[test]
+    fn test_validate_directory_symlinks_absolute_external_file_link_passes() {
+        let temp_dir = TempDir::new().unwrap();
+        let test_dir = temp_dir.path().join("test");
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        // Create an external file (not a directory)
+        let external_file = temp_dir.path().join("external.txt");
+        File::create(&external_file).unwrap();
+
+        // An ABSOLUTE symlink to it. copy_dir_all copies the link target
+        // verbatim, so the absolute path still resolves from the copied
+        // location - this must not be flagged. DotState's own home links
+        // into the repo are absolute, and folders containing them must be
+        // addable.
+        let symlink = test_dir.join("external_file_link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_file, &symlink).unwrap();
+
+        let result = validate_directory_symlinks(&test_dir).unwrap();
+        assert!(
+            result.is_safe,
+            "an absolute external file link survives the copy, got: {:?}",
+            result.issues
+        );
     }
 
     #[test]
