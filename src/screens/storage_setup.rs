@@ -1196,7 +1196,9 @@ impl StorageSetupScreen {
                     return Ok(ScreenAction::None);
                 }
 
-                let expanded_path = crate::git::expand_path(path_str);
+                // Shared expansion: relative paths resolve against home,
+                // like every other path input in the app.
+                let expanded_path = crate::utils::expand_path(path_str);
                 let validation = crate::git::validate_local_repo(&expanded_path);
 
                 if !validation.is_valid {

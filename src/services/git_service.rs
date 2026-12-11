@@ -9,15 +9,6 @@ use anyhow::Result;
 use std::path::Path;
 use tracing::warn;
 
-/// Result of checking for changes that need to be pushed.
-#[derive(Debug, Clone, Default)]
-pub struct ChangesCheckResult {
-    /// Whether there are any changes to push.
-    pub has_changes: bool,
-    /// List of changed files with their status (e.g., "M filename").
-    pub changed_files: Vec<String>,
-}
-
 /// Result of a sync operation.
 #[derive(Debug)]
 pub struct SyncResult {
@@ -51,58 +42,6 @@ pub struct GitStatus {
 pub struct GitService;
 
 impl GitService {
-    /// Check for changes that need to be pushed to remote.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Application configuration containing repo settings.
-    ///
-    /// # Returns
-    ///
-    /// A `ChangesCheckResult` containing information about pending changes.
-    #[must_use]
-    pub fn check_changes_to_push(config: &Config) -> ChangesCheckResult {
-        let mut result = ChangesCheckResult::default();
-
-        // Check if repository is configured and repo exists
-        if !config.is_repo_configured() {
-            return result;
-        }
-
-        let repo_path = &config.repo_path;
-        if !repo_path.exists() {
-            return result;
-        }
-
-        // Open git repository
-        let git_mgr = match GitManager::open_or_init(repo_path) {
-            Ok(mgr) => mgr,
-            Err(_) => return result,
-        };
-
-        // Get changed files (this includes both uncommitted and unpushed)
-        if let Ok(files) = git_mgr.get_changed_files() {
-            result.has_changes = !files.is_empty();
-            result.changed_files = files;
-        } else {
-            // Fallback to old method if get_changed_files fails
-            // Check for uncommitted changes
-            let has_uncommitted = git_mgr.has_uncommitted_changes().unwrap_or(false);
-
-            // Check for unpushed commits
-            let branch = git_mgr
-                .get_current_branch()
-                .unwrap_or_else(|| "main".to_string());
-            let has_unpushed = git_mgr
-                .has_unpushed_commits("origin", &branch)
-                .unwrap_or(false);
-
-            result.has_changes = has_uncommitted || has_unpushed;
-        }
-
-        result
-    }
-
     /// Fetch updates and check comprehensive status (uncommitted + ahead/behind).
     ///
     /// # Arguments
@@ -149,9 +88,13 @@ impl GitService {
 
         // 2. Fetch and check ahead/behind (if repo has a remote)
         // For GitHub mode, require token. For Local mode, try without token (SSH or public repo).
+        // The storage repo is always on `main`: commit_all creates the first
+        // commit there and ensure_main_branch renames master -> main. The
+        // branch is only unreadable in a broken repo, where `main` is the
+        // only sensible guess.
         let branch = git_mgr
             .get_current_branch()
-            .unwrap_or_else(|| config.default_branch.clone());
+            .unwrap_or_else(|| "main".to_string());
 
         // Check if repo has a remote configured
         let has_remote = git_mgr.has_remote("origin");
@@ -187,6 +130,14 @@ impl GitService {
                     warn!("Failed to get ahead/behind count: {}", e);
                 }
             }
+        } else {
+            // A repo without a remote is misconfigured, not synchronised:
+            // record it instead of leaving the status empty (the screen
+            // would show "up to date with the remote repository").
+            status.error = Some(format!(
+                "No 'origin' remote configured for {repo_path:?}. \
+                 Add one with: git remote add origin <url>"
+            ));
         }
 
         status
@@ -287,9 +238,27 @@ impl GitService {
             }
         };
 
+        // Sync needs an 'origin' remote: without one the pull/push below
+        // would fail mid-sync with a confusing error. Report the
+        // misconfiguration up front, before any commit is made.
+        if !git_mgr.has_remote("origin") {
+            return SyncResult {
+                success: false,
+                message: format!(
+                    "Error: No 'origin' remote configured for {repo_path:?}.\n\n\
+                     Add one with: git remote add origin <url>"
+                ),
+                pulled_count: None,
+            };
+        }
+
+        // The storage repo is always on `main`: commit_all creates the first
+        // commit there and ensure_main_branch renames master -> main. The
+        // branch is only unreadable in a broken repo, where `main` is the
+        // only sensible guess.
         let branch = git_mgr
             .get_current_branch()
-            .unwrap_or_else(|| config.default_branch.clone());
+            .unwrap_or_else(|| "main".to_string());
 
         // Get token based on repo mode
         let token_string = match config.repo_mode {
@@ -345,7 +314,9 @@ impl GitService {
                 if made_commit {
                     if let Err(reset_err) = git_mgr.reset_soft_head() {
                         // reset_soft_head failed - repo might be in a bad state (mid-rebase)
-                        // Try cleanup as fallback (this will lose changes but at least recover)
+                        // Try cleanup as fallback. The cleanup is soft: it never
+                        // rewrites the working tree, but the sync commit may
+                        // remain on the branch and needs manual inspection.
                         warn!("Failed to reset commit: {}, trying cleanup", reset_err);
                         if let Err(cleanup_err) = git_mgr.cleanup_failed_operation(&branch) {
                             warn!("Failed to cleanup after pull failure: {}", cleanup_err);
@@ -359,12 +330,22 @@ impl GitService {
                                 pulled_count: None,
                             };
                         }
-                        // Cleanup succeeded but changes were lost
+                        // Cleanup succeeded. The working tree was not
+                        // rewritten; the sync commit may still be on the
+                        // branch, and the worktree may differ from HEAD if
+                        // the rebase had already applied commits.
                         return SyncResult {
                             success: false,
                             message: format!(
-                                "{}\n\nYour changes could not be preserved.\n\
-                                The repository has been reset to a clean state.",
+                                "{}\n\nThe repository was cleaned up without \
+                                modifying your working tree. Run 'git status' \
+                                and 'git log' to inspect it: the commit from \
+                                this sync may still be on the branch, and can \
+                                be undone with 'git reset --soft HEAD~1' if it \
+                                should not be pushed. The working tree may \
+                                also differ from HEAD if a rebase had already \
+                                applied commits — review 'git status' before \
+                                committing again.",
                                 Self::format_error_chain("Failed to pull from remote", &e)
                             ),
                             pulled_count: None,
@@ -508,12 +489,14 @@ impl GitService {
     ///
     /// # Returns
     ///
-    /// A tuple of (`GitManager`, `was_existing`).
+    /// A tuple of (`GitManager`, `was_existing`, `backup`), where `backup`
+    /// is the kept directory of replaced contents (`None` if nothing was
+    /// replaced).
     pub fn clone_or_open(
         remote_url: &str,
         local_path: &Path,
         token: Option<&str>,
-    ) -> Result<(GitManager, bool)> {
+    ) -> Result<(GitManager, bool, Option<std::path::PathBuf>)> {
         GitManager::clone_or_open(remote_url, local_path, token)
     }
 
@@ -537,14 +520,6 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn test_check_changes_unconfigured() {
-        let config = Config::default();
-        let result = GitService::check_changes_to_push(&config);
-        assert!(!result.has_changes);
-        assert!(result.changed_files.is_empty());
-    }
-
-    #[test]
     fn test_load_changed_files_nonexistent() {
         let result = GitService::load_changed_files(&PathBuf::from("/nonexistent/path"));
         assert!(result.is_empty());
@@ -554,5 +529,34 @@ mod tests {
     fn test_get_diff_invalid_format() {
         let result = GitService::get_diff_for_file(&PathBuf::from("/tmp"), "invalid");
         assert!(result.is_none());
+    }
+
+    /// A repo without an 'origin' remote is misconfigured, not
+    /// synchronised: the status check must record an error instead of
+    /// leaving `error` empty (which the screen shows as "up to date").
+    #[test]
+    fn test_fetch_status_reports_missing_origin() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mgr = GitManager::open_or_init(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "a\n").unwrap();
+        mgr.commit_all("initial").unwrap();
+
+        let config = Config {
+            repo_path: tmp.path().to_path_buf(),
+            repo_mode: RepoMode::Local,
+            ..Default::default()
+        };
+
+        let status = GitService::fetch_and_check_status(&config);
+        let error = status
+            .error
+            .as_deref()
+            .expect("a repo without origin must record an error");
+        assert!(
+            error.contains("origin"),
+            "error must name the missing remote: {error}"
+        );
+        assert_eq!(status.ahead, 0);
+        assert_eq!(status.behind, 0);
     }
 }

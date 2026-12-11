@@ -264,11 +264,21 @@ impl SyncWithRemoteScreen {
         };
 
         if self.state.changed_files.is_empty() && !has_remote_changes {
-            let empty_message = Paragraph::new(
-                "No changes to sync.\n\nAll files are up to date with the remote repository.",
-            )
-            .wrap(Wrap { trim: true })
-            .block(
+            // A recorded status error (e.g. no 'origin' remote) must not be
+            // presented as "up to date with the remote repository".
+            let body = match self
+                .state
+                .git_status
+                .as_ref()
+                .and_then(|s| s.error.as_deref())
+            {
+                Some(err) => format!("Status check failed:\n\n{err}"),
+                None => {
+                    "No changes to sync.\n\nAll files are up to date with the remote repository."
+                        .to_string()
+                }
+            };
+            let empty_message = Paragraph::new(body).wrap(Wrap { trim: true }).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(ui_theme().border_type(false))

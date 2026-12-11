@@ -103,7 +103,7 @@ dotstate sync                        # commit local changes, pull with rebase, p
 dotstate sync -m "Update tmux keys"  # custom commit message
 ```
 
-Sync commits only when there are changes. If the pull hits a real conflict, sync stops and prints the manual steps. Do not run `git reset --hard` or `git checkout` inside the storage repo to recover. The repo holds the targets of the user's live config symlinks, so those commands can break a running desktop. Report the conflict to the user.
+Sync commits only when there are changes. If the pull hits a real conflict, the rebase is aborted, the repo is restored to its pre-pull state, and sync stops with an explanation. Do not run `git reset --hard` or `git checkout` inside the storage repo to recover. The repo holds the targets of the user's live config symlinks, so those commands can break a running desktop. Report the conflict to the user.
 
 ### Profiles
 
