@@ -40,6 +40,49 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
     report.results.iter().find(|r| r.check_name == check_name)
 }
 
+/// Finding 10: a real file sitting where a tracked symlink belongs must be
+/// reported as such, not folded into "points to wrong targets" (the
+/// accurate text was only shown with --verbose).
+#[test]
+fn doctor_reports_real_file_at_tracked_path_as_not_a_symlink() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_synced_file("work", ".zshrc", "stored content")
+        .with_env_override()
+        .build()?;
+
+    // Replace the symlink with a real file.
+    std::fs::remove_file(env.home_path(".zshrc"))?;
+    env.create_home_file(".zshrc", "real file content")?;
+
+    let config = doctor_config(&env, "work", false);
+    let report = run_doctor(config, false)?;
+
+    let not_symlink =
+        result_for(&report, "not-symlink").expect("a check must name the real file at the tracked path");
+    assert_eq!(not_symlink.status, ValidationStatus::Error);
+    assert!(
+        not_symlink.message.contains(".zshrc"),
+        "the message must name the path, got: {}",
+        not_symlink.message
+    );
+    assert!(
+        not_symlink.message.contains("instead of a symlink"),
+        "got: {}",
+        not_symlink.message
+    );
+
+    // The wrong-target bucket must not claim this case.
+    let invalid = result_for(&report, "invalid");
+    assert!(
+        invalid.map_or(true, |r| !r.message.contains("point to wrong targets")),
+        "a real file is not a wrong target"
+    );
+
+    Ok(())
+}
+
 /// Finding 9: coverage and validity must compare tracked sources against
 /// the winning layer (`ResolvedFile.source_profile`). A link recorded from
 /// common while the active profile's own copy wins must not pass both

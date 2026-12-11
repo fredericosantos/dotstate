@@ -1360,6 +1360,7 @@ impl Doctor {
         let mut invalid = Vec::new();
         let mut broken = Vec::new();
         let mut dangling = Vec::new();
+        let mut not_symlinks = Vec::new();
 
         for tracked in &symlink_mgr.tracking.symlinks {
             let relative = tracked
@@ -1374,10 +1375,7 @@ impl Doctor {
             match classify_symlink(tracked, expected) {
                 SymlinkHealth::Ok => {}
                 SymlinkHealth::Missing => broken.push(tracked.target.display().to_string()),
-                SymlinkHealth::NotASymlink => invalid.push(format!(
-                    "{} exists but is not a symlink",
-                    tracked.target.display()
-                )),
+                SymlinkHealth::NotASymlink => not_symlinks.push(tracked.target.display().to_string()),
                 SymlinkHealth::WrongTarget(link_target) => invalid.push(format!(
                     "{} -> {} (expected {})",
                     tracked.target.display(),
@@ -1416,7 +1414,40 @@ impl Doctor {
             );
         }
 
-        if invalid.is_empty() && broken.is_empty() && dangling.is_empty() {
+        if !not_symlinks.is_empty() {
+            // Name the files in the message itself: a real file - possibly
+            // newer than storage - sits where a tracked symlink belongs,
+            // and folding this into "wrong targets" hides that.
+            let mut names = not_symlinks
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if not_symlinks.len() > 3 {
+                names.push_str(&format!(" and {} more", not_symlinks.len() - 3));
+            }
+            self.add_result(
+                "Symlinks",
+                "not-symlink",
+                &format!(
+                    "{} tracked paths hold a real file or directory instead of a symlink: {names}",
+                    not_symlinks.len()
+                ),
+                ValidationStatus::Error,
+                Some("Re-activate profile"),
+                Some(vec![
+                    "Re-activation replaces them with symlinks; the originals are backed up first when backups are enabled".to_string(),
+                ]),
+                start,
+            );
+        }
+
+        if invalid.is_empty()
+            && broken.is_empty()
+            && dangling.is_empty()
+            && not_symlinks.is_empty()
+        {
             self.add_result(
                 "Symlinks",
                 "validity",
