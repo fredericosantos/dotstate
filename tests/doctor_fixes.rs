@@ -11,7 +11,9 @@ mod common;
 use anyhow::Result;
 use common::TestEnv;
 use dotstate::config::{Config, RepoMode};
-use dotstate::utils::doctor::{Doctor, DoctorOptions, DoctorReport, ValidationResult};
+use dotstate::utils::doctor::{
+    Doctor, DoctorOptions, DoctorReport, ValidationStatus, ValidationResult,
+};
 
 fn doctor_config(env: &TestEnv, active_profile: &str, backup_enabled: bool) -> Config {
     Config {
@@ -36,6 +38,60 @@ fn run_doctor(config: Config, fix: bool) -> Result<DoctorReport> {
 
 fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a ValidationResult> {
     report.results.iter().find(|r| r.check_name == check_name)
+}
+
+/// Finding 4: a successful fix must clear the issue it repaired, so the
+/// summary, verdict and exit code stop reporting it. Here a real file sits
+/// where a tracked symlink belongs (an Error); the fix recreates the link.
+#[test]
+fn doctor_fix_successful_fix_clears_the_error_from_the_summary() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_synced_file("work", ".zshrc", "stored content")
+        .with_env_override()
+        .build()?;
+
+    // Replace the symlink with a real file: validity reports an Error.
+    std::fs::remove_file(env.home_path(".zshrc"))?;
+    env.create_home_file(".zshrc", "real file content")?;
+
+    let config = doctor_config(&env, "work", true);
+    let report = run_doctor(config, true)?;
+
+    // The fix ran and the repaired issue no longer counts as an error.
+    assert_eq!(report.summary.errors, 0);
+    assert_eq!(report.summary.fixed, 1);
+    env.assert_symlink_points_to(".zshrc", &env.profile_file_path("work", ".zshrc"));
+
+    Ok(())
+}
+
+/// Finding 4: a fix that cannot run must not count as fixed, and the issue
+/// must stay reported. With no active profile, "Re-activate profile" fails.
+#[test]
+fn doctor_fix_failed_fix_is_not_counted_as_fixed() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_synced_file("work", ".zshrc", "stored content")
+        .with_env_override()
+        .build()?;
+
+    // Nothing tracked and no profile named in the config: the fix cannot run.
+    let mut tracking = env.load_tracking()?;
+    tracking.symlinks.clear();
+    tracking.active_profile = String::new();
+    env.save_tracking(&tracking)?;
+
+    let config = doctor_config(&env, "", false);
+    let report = run_doctor(config, true)?;
+
+    assert_eq!(report.summary.fixed, 0);
+    let tracking_result = result_for(&report, "tracking").expect("tracking check missing");
+    assert_eq!(tracking_result.status, ValidationStatus::Warning);
+
+    Ok(())
 }
 
 /// Finding 3: the "Sync activation state" fix must reconcile the tracking
@@ -94,7 +150,7 @@ fn doctor_fix_reactivate_backs_up_home_file_when_config_says_so() -> Result<()> 
     env.save_tracking(&tracking)?;
 
     let config = doctor_config(&env, "work", true);
-    let report = run_doctor(config, true)?;
+    let _report = run_doctor(config, true)?;
 
     // The link was recreated ...
     env.assert_symlink_points_to(".zshrc", &env.profile_file_path("work", ".zshrc"));

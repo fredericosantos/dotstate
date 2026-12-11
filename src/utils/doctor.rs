@@ -65,6 +65,8 @@ pub struct Doctor {
     options: DoctorOptions,
     results: Vec<ValidationResult>,
     start_time: Instant,
+    /// Number of fixes `apply_fixes` actually completed successfully.
+    fixes_applied: usize,
 }
 
 // ============================================================================
@@ -251,6 +253,12 @@ fn print_summary(summary: &DoctorSummary, fix_mode: bool) {
             "🔧".with(Color::Green),
             format!("{} issues auto-fixed", summary.fixed).with(Color::Green)
         );
+    } else if fix_mode && summary.fixable > 0 {
+        println!(
+            "  {} {}",
+            "⚠".with(Color::Yellow),
+            format!("{} issues could not be auto-fixed", summary.fixable).with(Color::Yellow)
+        );
     } else if summary.fixable > 0 {
         println!(
             "  {} {}",
@@ -299,6 +307,7 @@ impl Doctor {
             options,
             results: Vec::new(),
             start_time: Instant::now(),
+            fixes_applied: 0,
         }
     }
 
@@ -400,7 +409,9 @@ impl Doctor {
             .iter()
             .filter(|r| r.fixable && r.status != ValidationStatus::Pass)
             .count();
-        let fixed = if self.options.fix_mode { fixable } else { 0 };
+        // Only fixes that actually completed count as fixed; failed fixes
+        // stay in `fixable` and in the warning/error counts above.
+        let fixed = self.fixes_applied;
 
         DoctorSummary {
             total_checks: self.results.len(),
@@ -1697,14 +1708,15 @@ impl Doctor {
     // ========================================================================
 
     fn apply_fixes(&mut self) -> Result<()> {
-        let fixable: Vec<ValidationResult> = self
+        let targets: Vec<usize> = self
             .results
             .iter()
-            .filter(|r| r.fixable && r.status != ValidationStatus::Pass)
-            .cloned()
+            .enumerate()
+            .filter(|(_, r)| r.fixable && r.status != ValidationStatus::Pass)
+            .map(|(i, _)| i)
             .collect();
 
-        if fixable.is_empty() {
+        if targets.is_empty() {
             return Ok(());
         }
 
@@ -1716,22 +1728,49 @@ impl Doctor {
                 "Applying fixes"
                     .with(Color::Cyan)
                     .attribute(Attribute::Bold),
-                format!("({} issues)", fixable.len()).with(Color::DarkGrey)
+                format!("({} issues)", targets.len()).with(Color::DarkGrey)
             );
             println!("{}", "─".repeat(50).with(Color::DarkGrey));
         }
 
-        for issue in fixable {
-            if let Some(action) = &issue.fix_action {
-                let success = self.apply_single_fix(action)?;
-                if !self.options.json_output {
-                    let icon = if success {
-                        "✓".with(Color::Green).to_string()
-                    } else {
-                        "✗".with(Color::Red).to_string()
-                    };
-                    println!("  {icon} {action}");
+        for i in targets {
+            let Some(action) = self.results[i].fix_action.clone() else {
+                continue;
+            };
+
+            // A fix that errors must not abort the loop: the remaining fixes
+            // still run, and the failure is recorded like any other.
+            let outcome = self.apply_single_fix(&action);
+            let success = match &outcome {
+                Ok(success) => *success,
+                Err(e) => {
+                    tracing::warn!("Fix '{action}' failed: {e}");
+                    false
                 }
+            };
+
+            if !self.options.json_output {
+                let icon = if success {
+                    "✓".with(Color::Green).to_string()
+                } else {
+                    "✗".with(Color::Red).to_string()
+                };
+                match &outcome {
+                    Ok(_) => println!("  {icon} {action}"),
+                    Err(e) => println!("  {icon} {action}: {e}"),
+                }
+            }
+
+            if success {
+                self.fixes_applied += 1;
+                // Record the outcome in the result itself, so the summary,
+                // the verdict and the exit code reflect what was repaired
+                // instead of counting every fixable issue as fixed.
+                let result = &mut self.results[i];
+                result.message = format!("Fixed: {}", result.message);
+                result.status = ValidationStatus::Pass;
+                result.fixable = false;
+                result.fix_action = None;
             }
         }
 
