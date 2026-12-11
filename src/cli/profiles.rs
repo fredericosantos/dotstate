@@ -327,17 +327,17 @@ pub fn cmd_deactivate() -> Result<()> {
     let operations = symlink_mgr.deactivate_profile_with_restore(&config.active_profile, true)?;
 
     // Report results
-    // Count Success and Skipped as successful (Skipped = symlink already gone or not our symlink)
-    let success_count = operations
+    // Skipped = symlink already gone or not our symlink: nothing was put
+    // back for it, so it must not count as restored. Failed = the symlink
+    // was removed but the file could not be restored.
+    let restored_count = operations
         .iter()
-        .filter(|op| {
-            matches!(
-                op.status,
-                OperationStatus::Success | OperationStatus::Skipped(_)
-            )
-        })
+        .filter(|op| matches!(op.status, OperationStatus::Success))
         .count();
-    let failed_count = operations.len() - success_count;
+    let failed_count = operations
+        .iter()
+        .filter(|op| matches!(op.status, OperationStatus::Failed(_)))
+        .count();
 
     if operations.is_empty() {
         println!(
@@ -346,8 +346,9 @@ pub fn cmd_deactivate() -> Result<()> {
         );
     } else if failed_count > 0 {
         eprintln!(
-            "{} Deactivated {success_count} files, {failed_count} failed",
-            icons.warning()
+            "{} Deactivated {} files, {failed_count} failed",
+            icons.warning(),
+            operations.len() - failed_count
         );
         for op in &operations {
             if let OperationStatus::Failed(msg) = &op.status {
@@ -363,7 +364,7 @@ pub fn cmd_deactivate() -> Result<()> {
             .context("Failed to save configuration")?;
 
         println!("{} Successfully deactivated dotstate", icons.success());
-        println!("   {success_count} files restored");
+        println!("   {restored_count} files restored");
         println!(
             "{} Dotstate is now deactivated. Use 'dotstate activate' to reactivate.",
             icons.lightbulb()

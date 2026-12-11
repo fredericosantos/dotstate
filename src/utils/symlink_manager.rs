@@ -995,6 +995,18 @@ impl SymlinkManager {
                 "Could not restore {:?}: repo file doesn't exist, has errors, or no backup available",
                 tracked.target
             );
+            // The symlink is gone but nothing was put back: report a failure
+            // so callers do not claim the file was restored.
+            return Ok(SymlinkOperation {
+                source: tracked.source.clone(),
+                target: tracked.target.clone(),
+                backup: tracked.backup.clone(),
+                status: OperationStatus::Failed(format!(
+                    "Symlink removed, but {:?} could not be restored: repo file missing or no backup available",
+                    tracked.target
+                )),
+                timestamp,
+            });
         }
 
         Ok(SymlinkOperation {
@@ -2086,6 +2098,40 @@ mod tests {
                 "unexpected obstacle for {path}"
             );
         }
+    }
+
+    #[test]
+    fn test_deactivate_reports_failure_when_nothing_was_restored() {
+        let (temp_dir, mut manager) = setup_test_env();
+        let home = temp_dir.path();
+
+        // Profile folder with one file.
+        let profile_path = temp_dir.path().join("dotstate/test-profile");
+        fs::create_dir_all(&profile_path).unwrap();
+        fs::write(profile_path.join(".testrc"), b"test content").unwrap();
+
+        // Activate (backups off): link created and tracked, no backup made.
+        let resolved = vec![crate::utils::profile_manifest::ResolvedFile {
+            relative_path: ".testrc".to_string(),
+            source_profile: "test-profile".to_string(),
+        }];
+        manager
+            .activate_resolved_with_home("test-profile", &resolved, home)
+            .unwrap();
+
+        // The repo file is lost before deactivation: the symlink can be
+        // removed, but nothing can be put back in its place.
+        fs::remove_file(profile_path.join(".testrc")).unwrap();
+
+        let ops = manager
+            .deactivate_profile_with_restore("test-profile", true)
+            .unwrap();
+        assert_eq!(ops.len(), 1);
+        assert!(
+            matches!(ops[0].status, OperationStatus::Failed(_)),
+            "expected Failed when nothing was restored, got {:?}",
+            ops[0].status
+        );
     }
 
     // More tests would go here...
