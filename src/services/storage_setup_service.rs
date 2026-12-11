@@ -533,8 +533,8 @@ impl StorageSetupService {
                 .await?;
 
         match discovery_result {
-            Ok((profiles, _is_new_created)) => {
-                // NOTE: `is_new_created` (the manifest had no profiles and a
+            Ok((profiles, created_default)) => {
+                // NOTE: `created_default` (the manifest had no profiles and a
                 // default was created) must NOT flip `is_new_repo`: the flag
                 // comes from the clone/create step. A reused repo with an
                 // empty manifest is still an existing repo, and app.rs picks
@@ -550,6 +550,10 @@ impl StorageSetupService {
                         "Setup complete!\n\nRepository: {}/{}\nLocal path: {:?}\n\nNo profiles found. You can create one from the main menu.\n\nPreparing main menu...",
                         username, setup_data.repo_name, repo_path
                     )
+                } else if created_default {
+                    // The default profile was created by this setup run;
+                    // claiming it was "found" would be wrong.
+                    "Setup complete!\n\nCreated default profile in the repository.\n\nPreparing profile selection...".to_string()
                 } else {
                     format!(
                         "Setup complete!\n\nFound {} profile(s) in the repository.\n\nPreparing profile selection...",
@@ -835,6 +839,44 @@ mod tests {
             !repo_path.exists(),
             "cleanup_repo=true must remove the directory"
         );
+    }
+
+    /// When discovery creates the default profile itself, the status
+    /// message must report it as created, not "Found".
+    #[test]
+    fn test_discovering_profiles_reports_created_default() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // A manifest with no profiles triggers default creation.
+        ProfileManifest::default().save(tmp.path()).unwrap();
+
+        let mut data = setup_data(false);
+        data.username = Some("user".to_string());
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime
+            .block_on(StorageSetupService::handle_discovering_profiles(
+                data,
+                tmp.path(),
+            ))
+            .expect("discovery should succeed");
+
+        match result {
+            StepResult::Continue { status_message, .. } => {
+                assert!(
+                    status_message.contains("Created default profile"),
+                    "the message must report the created profile as created: {status_message}"
+                );
+                assert!(
+                    !status_message.contains("Found"),
+                    "the message must not claim the profile was found: {status_message}"
+                );
+                assert!(
+                    tmp.path().join("Personal").is_dir(),
+                    "the default profile directory must be created"
+                );
+            }
+            other => panic!("expected Continue, got {other:?}"),
+        }
     }
 
     /// Profile discovery must not flip `is_new_repo`: the flag comes from
