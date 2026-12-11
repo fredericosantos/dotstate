@@ -672,11 +672,17 @@ pub fn validate_before_sync(
 
 /// Validate that we can create a symlink before deleting the original file
 ///
-/// This performs a dry-run check to ensure the symlink operation will succeed.
+/// This check is read-only apart from one transient probe file: it never
+/// creates directories. The symlink's parent folder may not exist yet (it
+/// is created together with the link), so the check walks up to the
+/// nearest existing ancestor and probes that. A failed validation leaves
+/// the filesystem exactly as it was.
+///
 /// It checks:
 /// 1. Original source file/directory exists (so we can copy it to repo)
-/// 2. Target parent directory can be created
-/// 3. Target location is writable
+/// 2. The target's parent chain resolves to an existing directory
+/// 3. That directory is writable (probed with a `.dotstate_write_test`
+///    file that is always removed)
 ///
 /// Note: `original_source` is the file in the home directory that will be copied.
 /// `_symlink_source` is where the symlink will point (in the repo, will be created).
@@ -693,40 +699,41 @@ pub fn validate_symlink_creation(
         )));
     }
 
-    // Check if target parent directory can be created
-    if let Some(parent) = target.parent() {
-        if !parent.exists() {
-            // Try to create it (dry run - we'll remove it if it's empty)
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create parent directory: {parent:?}"))?;
+    let Some(parent) = target.parent() else {
+        return Ok(ValidationResult::safe());
+    };
 
-            // Check if we created an empty directory (remove it for dry run)
-            if parent.read_dir()?.next().is_none() {
-                let _ = std::fs::remove_dir(parent);
-            }
-        } else if !parent.is_dir() {
-            return Ok(ValidationResult::unsafe_with(format!(
-                "Target parent exists but is not a directory: {parent:?}"
-            )));
-        }
-    }
-
-    // Check if target location is writable (if parent exists)
-    if let Some(parent) = target.parent() {
-        if parent.exists() {
-            // Try to create a test file to check write permissions
-            let test_file = parent.join(".dotstate_write_test");
-            if std::fs::File::create(&test_file).is_ok() {
-                let _ = std::fs::remove_file(&test_file);
-            } else {
+    // Nearest existing ancestor of the target's parent. Creating the
+    // missing levels needs a writable existing ancestor; nothing here
+    // creates anything itself.
+    let mut probe_dir = parent.to_path_buf();
+    while !probe_dir.exists() {
+        match probe_dir.parent() {
+            Some(p) => probe_dir = p.to_path_buf(),
+            None => {
                 return Ok(ValidationResult::unsafe_with(format!(
-                    "Cannot write to target location: {parent:?}"
-                )));
+                    "Cannot reach target location {target:?}: no existing parent directory"
+                )))
             }
         }
     }
 
-    Ok(ValidationResult::safe())
+    if !probe_dir.is_dir() {
+        return Ok(ValidationResult::unsafe_with(format!(
+            "Target parent cannot be created: {probe_dir:?} exists but is not a directory"
+        )));
+    }
+
+    // Probe write access with a transient file that is always removed.
+    let test_file = probe_dir.join(".dotstate_write_test");
+    if std::fs::File::create(&test_file).is_ok() {
+        let _ = std::fs::remove_file(&test_file);
+        Ok(ValidationResult::safe())
+    } else {
+        Ok(ValidationResult::unsafe_with(format!(
+            "Cannot write to target location: {probe_dir:?}"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -987,6 +994,58 @@ mod tests {
         // Should not panic, should return false (too deep)
         let result = contains_nested_git_repo(temp_dir.path()).unwrap();
         assert!(!result); // Too deep, assumes safe
+    }
+
+    #[test]
+    fn test_validate_symlink_creation_leaves_no_directories_behind() {
+        let temp_dir = TempDir::new().unwrap();
+        let original_source = temp_dir.path().join("source.txt");
+        File::create(&original_source).unwrap();
+        let symlink_source = temp_dir.path().join("repo").join("source.txt");
+
+        // Target two levels deep: neither parent level exists yet.
+        let target = temp_dir
+            .path()
+            .join("missing_parent")
+            .join("missing_grandparent")
+            .join("target");
+
+        let result = validate_symlink_creation(&original_source, &symlink_source, &target).unwrap();
+        assert!(result.is_safe);
+
+        // The validation is read-only: nothing it checked for was created.
+        assert!(
+            !temp_dir.path().join("missing_parent").exists(),
+            "a failed-or-successful validation must not leave directories behind"
+        );
+        assert!(!temp_dir.path().join(".dotstate_write_test").exists());
+    }
+
+    #[test]
+    fn test_validate_symlink_creation_unwritable_ancestor_is_unsafe() {
+        let temp_dir = TempDir::new().unwrap();
+        let original_source = temp_dir.path().join("source.txt");
+        File::create(&original_source).unwrap();
+        let symlink_source = temp_dir.path().join("repo").join("source.txt");
+
+        let ro_dir = temp_dir.path().join("ro");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        let target = ro_dir.join("sub").join("target");
+        let result = validate_symlink_creation(&original_source, &symlink_source, &target).unwrap();
+        assert!(!result.is_safe);
+
+        #[cfg(unix)]
+        {
+            // Restore so the temp dir can be cleaned up.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[test]
