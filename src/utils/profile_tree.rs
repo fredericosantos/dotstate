@@ -161,7 +161,15 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
     }
 
     for (n, root) in roots.iter().enumerate() {
-        walk(*root, &[], n + 1 == roots.len(), 0, &children, &mut seen, &mut rows);
+        walk(
+            *root,
+            &[],
+            n + 1 == roots.len(),
+            0,
+            &children,
+            &mut seen,
+            &mut rows,
+        );
     }
     // Profiles that only appear in an inheritance cycle are never reached from a root.
     for i in 0..profiles.len() {
