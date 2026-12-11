@@ -30,7 +30,6 @@ pub enum OperationStatus {
     Success,
     Failed(String),
     Skipped(String),
-    RolledBack,
 }
 
 /// A path that would stop a link from being created (see `find_activation_obstacles`).
@@ -59,19 +58,6 @@ pub fn format_obstacles(obstacles: &[ActivationObstacle]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Report of a profile switch operation
-#[derive(Debug)]
-pub struct SwitchReport {
-    /// Symlinks that were removed (old profile)
-    pub removed: Vec<SymlinkOperation>,
-    /// Symlinks that were created (new profile)
-    pub created: Vec<SymlinkOperation>,
-    /// Any errors that occurred
-    pub errors: Vec<(PathBuf, String)>,
-    /// Whether a rollback was performed
-    pub rollback_performed: bool,
 }
 
 /// Preview of what would happen during a switch
@@ -224,22 +210,11 @@ impl SymlinkManager {
         })
     }
 
-    /// Activate a profile by creating all its symlinks
-    pub fn activate_profile(
-        &mut self,
-        profile_name: &str,
-        files: &[String],
-    ) -> Result<Vec<SymlinkOperation>> {
-        let resolved =
-            crate::utils::profile_manifest::ResolvedFile::from_files(profile_name, files);
-        self.activate_resolved(profile_name, &resolved)
-    }
-
     /// Activate a profile using resolved files from inheritance chain.
     ///
-    /// Unlike `activate_profile`, this method accepts files that may come from
-    /// different profile directories (due to inheritance). Each `ResolvedFile`
-    /// specifies which profile folder (or "common") contains the file.
+    /// Accepts files that may come from different profile directories (due to
+    /// inheritance). Each `ResolvedFile` specifies which profile folder (or
+    /// "common") contains the file.
     ///
     /// # Arguments
     /// * `profile_name` - The active profile name (for tracking)
@@ -319,11 +294,6 @@ impl SymlinkManager {
         );
 
         Ok(operations)
-    }
-
-    /// Deactivate a profile by removing its symlinks
-    pub fn deactivate_profile(&mut self, profile_name: &str) -> Result<Vec<SymlinkOperation>> {
-        self.deactivate_profile_with_restore(profile_name, true)
     }
 
     /// Deactivate all symlinks, optionally restoring original files.
@@ -521,60 +491,6 @@ impl SymlinkManager {
         }
 
         obstacles
-    }
-
-    /// Switch from one profile to another
-    pub fn switch_profile(
-        &mut self,
-        from: &str,
-        to: &str,
-        to_files: &[String],
-    ) -> Result<SwitchReport> {
-        info!("Switching profile: {} -> {}", from, to);
-
-        let mut report = SwitchReport {
-            removed: Vec::new(),
-            created: Vec::new(),
-            errors: Vec::new(),
-            rollback_performed: false,
-        };
-
-        // Step 1: Deactivate old profile WITHOUT restoring files
-        // We don't restore because we're about to activate a new profile
-        // which will either create new symlinks or leave files unmanaged
-        match self.deactivate_profile_with_restore(from, false) {
-            Ok(ops) => report.removed = ops,
-            Err(e) => {
-                error!("Failed to deactivate profile {}: {}", from, e);
-                report.errors.push((PathBuf::from(from), e.to_string()));
-                return Ok(report);
-            }
-        }
-
-        // Step 2: Activate new profile
-        match self.activate_profile(to, to_files) {
-            Ok(ops) => report.created = ops,
-            Err(e) => {
-                error!("Failed to activate profile {}: {}", to, e);
-                report.errors.push((PathBuf::from(to), e.to_string()));
-
-                // Attempt rollback - reactivate the old profile
-                // Note: We don't have access to the old profile's files here,
-                // so rollback is limited. The caller should handle this better.
-                warn!("Attempting rollback to profile: {}", from);
-                // Rollback requires the profile's file list, which we don't have here
-                // This is a limitation - rollback should be handled at a higher level
-                report.rollback_performed = false;
-                report.errors.push((
-                    PathBuf::from("rollback"),
-                    format!(
-                        "Rollback not fully supported - profile '{from}' may need manual reactivation"
-                    ),
-                ));
-            }
-        }
-
-        Ok(report)
     }
 
     /// Preview what would happen during a switch (dry run)
@@ -1067,29 +983,6 @@ impl SymlinkManager {
         self.remove_symlink_with_restore(tracked)
     }
 
-    /// Rollback to a previous profile state
-    ///
-    /// This is a simplified rollback that attempts to reactivate the specified profile.
-    /// In a real scenario, we'd need to restore the exact state from before the switch attempt.
-    ///
-    /// # Arguments
-    /// * `profile_name` - Name of the profile to rollback to
-    /// * `files` - List of files that should be synced for this profile
-    ///
-    /// # Returns
-    /// * `Ok(())` if rollback was successful
-    /// * `Err` if rollback failed
-    ///
-    /// # Note
-    /// This function is currently not used because rollback requires the profile's file list,
-    /// which is not available at the point where rollback would be needed.
-    #[allow(dead_code)]
-    fn rollback_to_profile(&mut self, profile_name: &str, files: &[String]) -> Result<()> {
-        warn!("Rollback functionality is simplified - manual intervention may be needed");
-        self.activate_profile(profile_name, files)?;
-        Ok(())
-    }
-
     /// Save tracking data to disk.
     /// Uses atomic write (temp file + rename) to prevent corruption on crash.
     pub fn save_tracking(&self) -> Result<()> {
@@ -1388,37 +1281,10 @@ impl SymlinkManager {
         Ok(operation)
     }
 
-    /// Ensure all files in a profile have their symlinks created.
-    ///
-    /// This is an efficient "reconciliation" method that only creates symlinks for files
-    /// that are missing them. It's perfect for after pulling changes from remote, where
-    /// new files may have been added but their symlinks don't exist locally yet.
-    ///
-    /// Unlike `activate_profile`, this does NOT remove any existing symlinks - it only
-    /// adds missing ones.
-    ///
-    /// # Arguments
-    ///
-    /// * `profile_name` - Name of the profile
-    /// * `files` - List of files that should have symlinks (relative paths)
-    ///
-    /// # Returns
-    ///
-    /// A tuple of (`created_count`, `skipped_count`, errors)
-    pub fn ensure_profile_symlinks(
-        &mut self,
-        profile_name: &str,
-        files: &[String],
-    ) -> Result<(usize, usize, Vec<String>)> {
-        let resolved =
-            crate::utils::profile_manifest::ResolvedFile::from_files(profile_name, files);
-        self.ensure_resolved_symlinks(profile_name, &resolved)
-    }
-
     /// Ensure all resolved files have their symlinks created.
     ///
-    /// Like `ensure_profile_symlinks` but works with `ResolvedFile` entries
-    /// that may come from different profile directories due to inheritance.
+    /// Works with `ResolvedFile` entries that may come from different profile
+    /// directories due to inheritance.
     /// Only creates missing symlinks; does NOT remove existing ones.
     pub fn ensure_resolved_symlinks(
         &mut self,
