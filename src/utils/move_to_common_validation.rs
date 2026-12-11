@@ -666,7 +666,11 @@ mod tests {
         fs::create_dir_all(profile_b.join(".config")).unwrap();
 
         fs::write(profile_a.join(".config").join("settings.json"), b"a").unwrap();
-        fs::write(profile_b.join(".config").join("settings.json"), b"different").unwrap();
+        fs::write(
+            profile_b.join(".config").join("settings.json"),
+            b"different",
+        )
+        .unwrap();
 
         let mut manifest = crate::utils::ProfileManifest::default();
         manifest.add_profile("profile_a".to_string(), None);
