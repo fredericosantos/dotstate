@@ -41,10 +41,6 @@ pub struct PackageValidation {
     pub error_message: Option<String>,
 }
 
-/// Service for package-related operations.
-///
-/// This service provides a clean interface for package operations without
-/// direct dependencies on UI state.
 /// Parameters for creating a package.
 #[derive(Debug)]
 pub struct PackageCreationParams<'a> {
@@ -68,6 +64,10 @@ pub enum PackageScope<'a> {
     Profile(&'a str),
 }
 
+/// Service for package-related operations.
+///
+/// This service provides a clean interface for package operations without
+/// direct dependencies on UI state.
 pub struct PackageService;
 
 impl PackageService {
