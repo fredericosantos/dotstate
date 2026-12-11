@@ -172,7 +172,7 @@ fn successful_clone_swaps_in_fresh_repo() -> Result<()> {
         "remote content\n",
     )?;
 
-    let (_, was_existing) = GitManager::clone_or_open(remote_b.to_str().unwrap(), &path, None)?;
+    let (_, was_existing, _) = GitManager::clone_or_open(remote_b.to_str().unwrap(), &path, None)?;
 
     assert!(!was_existing, "a replaced repo is not 'existing'");
     assert!(path.join(".git").exists());
@@ -189,13 +189,32 @@ fn successful_clone_swaps_in_fresh_repo() -> Result<()> {
         Some(remote_b.to_str().unwrap()),
         "origin must point at the newly requested remote"
     );
-    // No leftover staging or backup directories in the parent.
-    let leftovers: Vec<_> = fs::read_dir(tmp.path())?
+    // The staging directory is gone; the replaced repo is kept as a backup
+    // (never deleted — see `successful_clone_keeps_replaced_directory`).
+    let staging: Vec<_> = fs::read_dir(tmp.path())?
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(".dotstate-"))
+        .filter(|n| n.starts_with(".dotstate-clone-"))
         .collect();
-    assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
+    assert!(staging.is_empty(), "staging leftovers: {staging:?}");
+    let backups: Vec<_> = fs::read_dir(tmp.path())?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with(".dotstate-replaced-"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(
+        backups.len(),
+        1,
+        "the replaced repo must be kept: {backups:?}"
+    );
+    assert!(
+        backups[0].join("existing.txt").exists() && backups[0].join(".git").exists(),
+        "the backup must hold the old repo, commit included"
+    );
     Ok(())
 }
 
@@ -208,7 +227,7 @@ fn ssh_origin_for_same_repo_is_reused() -> Result<()> {
     let path = tmp.path().join("storage");
     repo_with_origin(&path, "git@github.com:user/repo.git")?;
 
-    let (_, was_existing) =
+    let (_, was_existing, _) =
         GitManager::clone_or_open("https://github.com/user/repo.git", &path, None)?;
 
     assert!(
@@ -304,6 +323,53 @@ fn non_repo_directory_survives_failed_clone() -> Result<()> {
     assert_eq!(
         fs::read_to_string(path.join("user-file.txt"))?,
         "precious\n"
+    );
+    Ok(())
+}
+
+/// A successful replacement must never delete the old contents: the swap is
+/// reached without any safety check for a damaged repo or a non-repo
+/// directory, and even the checked branch cannot see ignored files, stashes,
+/// detached HEADs or unpushed commits on other branches. The moved-aside
+/// directory is kept as a sibling `.dotstate-replaced-*` backup and reported.
+#[test]
+fn successful_clone_keeps_replaced_directory() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let remote = bare_remote(tmp.path())?;
+    let path = tmp.path().join("storage");
+    // A non-git directory with user files at the target path.
+    fs::create_dir_all(&path)?;
+    fs::write(path.join("notes.txt"), "precious notes\n")?;
+
+    let outcome = GitManager::clone_or_open(remote.to_str().unwrap(), &path, None);
+    assert!(outcome.is_ok(), "the clone must succeed");
+
+    // The fresh clone is in place.
+    assert!(path.join(".git").exists(), "the clone must be at the path");
+    assert!(
+        path.join("from-remote.txt").exists(),
+        "the cloned content must be in place"
+    );
+
+    // The old directory survives as a sibling backup holding the user's file.
+    let backups: Vec<_> = fs::read_dir(tmp.path())?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with(".dotstate-replaced-"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(
+        backups.len(),
+        1,
+        "exactly one backup directory must be kept: {backups:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(backups[0].join("notes.txt"))?,
+        "precious notes\n",
+        "the user's files must survive in the backup"
     );
     Ok(())
 }

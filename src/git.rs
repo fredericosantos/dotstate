@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use git2::{build::RepoBuilder, Cred, FetchOptions, RemoteCallbacks, Repository, Signature};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::{debug, info, warn};
 
@@ -1595,14 +1595,20 @@ impl GitManager {
     ///    (uncommitted changes, local-only or unpushed commits) is never
     ///    replaced: the call fails instead.
     ///
-    /// Returns `Ok((GitManager, was_existing))` where `was_existing` indicates if an
-    /// existing repository was reused.
+    /// Returns `Ok((GitManager, was_existing, backup))` where `was_existing`
+    /// indicates if an existing repository was reused, and `backup` is the
+    /// directory the replaced contents were moved to (kept, never deleted;
+    /// `None` when nothing was replaced).
     ///
     /// # Arguments
     /// * `url` - The remote URL to clone from (without token)
     /// * `path` - Local path for the repository
     /// * `token` - Optional GitHub token for authentication
-    pub fn clone_or_open(url: &str, path: &Path, token: Option<&str>) -> Result<(Self, bool)> {
+    pub fn clone_or_open(
+        url: &str,
+        path: &Path,
+        token: Option<&str>,
+    ) -> Result<(Self, bool, Option<PathBuf>)> {
         Self::clone_or_open_with_options(url, path, token, true)
     }
 
@@ -1613,12 +1619,17 @@ impl GitManager {
     /// * `path` - Local path for the repository
     /// * `token` - Optional GitHub token for authentication
     /// * `embed_credentials` - Whether to embed credentials in the URL
+    ///
+    /// # Returns
+    /// `Ok((GitManager, was_existing, backup))`; `backup` holds the replaced
+    /// directory when the clone replaced existing contents (kept, never
+    /// deleted), `None` otherwise.
     pub fn clone_or_open_with_options(
         url: &str,
         path: &Path,
         token: Option<&str>,
         embed_credentials: bool,
-    ) -> Result<(Self, bool)> {
+    ) -> Result<(Self, bool, Option<PathBuf>)> {
         // Check if repository already exists
         if path.join(".git").exists() {
             debug!(
@@ -1631,7 +1642,7 @@ impl GitManager {
                     // Validate remote URL matches (comparing without credentials)
                     if git_manager.validate_remote_url("origin", url).is_ok() {
                         info!("Using existing repository at {:?}", path);
-                        return Ok((git_manager, true));
+                        return Ok((git_manager, true, None));
                     }
 
                     // Remote mismatch: the repo would be replaced by a fresh clone.
@@ -1665,7 +1676,7 @@ impl GitManager {
         } else {
             // Clone fresh
             let manager = Self::clone_with_options(url, path, token, embed_credentials)?;
-            Ok((manager, false))
+            Ok((manager, false, None))
         }
     }
 
@@ -1715,12 +1726,14 @@ impl GitManager {
     ///
     /// The old contents are moved aside only once a verified clone exists, and
     /// restored if the swap fails. A failed clone leaves `path` untouched.
+    /// The moved-aside directory is kept (returned as `Some(backup)`) and
+    /// never deleted: see the note at the swap.
     fn clone_fresh_and_swap(
         url: &str,
         path: &Path,
         token: Option<&str>,
         embed_credentials: bool,
-    ) -> Result<(Self, bool)> {
+    ) -> Result<(Self, bool, Option<PathBuf>)> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1760,15 +1773,24 @@ impl GitManager {
                 anyhow::Error::new(e).context("Failed to move the cloned repository into place")
             );
         }
-        if let Err(e) = std::fs::remove_dir_all(&backup) {
-            warn!("Failed to remove the replaced directory {backup:?}: {e}");
-        }
+        // Keep the replaced directory — never delete it. Several states
+        // reach this swap with no `ensure_replaceable` check at all (a
+        // damaged repo that still holds commits, a non-repo directory with
+        // user files), and even the checked branch cannot see ignored
+        // files, stashes, a detached HEAD or unpushed commits on other
+        // branches. Deleting the backup would destroy data with no copy;
+        // keep it and report where it is so the user can recover or remove
+        // it themselves.
+        warn!(
+            "The replaced directory was kept for recovery: {backup:?} \
+             (delete it manually once its contents are no longer needed)"
+        );
 
         // Reopen at the final path: the clone's handle points at the staging
         // directory, which no longer exists under that name.
         let repo = Repository::open(path)
             .with_context(|| format!("Failed to open cloned repository at {path:?}"))?;
-        Ok((Self { repo }, false))
+        Ok((Self { repo }, false, Some(backup)))
     }
 
     /// Validate that the repository's remote URL matches the expected URL.
@@ -2551,7 +2573,7 @@ mod tests {
         git_cmd(&seed, &["push", "-u", "origin", "main"]);
 
         let path = tmp.path().join("clone");
-        let (mgr, was_existing) = GitManager::clone_or_open_with_options(
+        let (mgr, was_existing, _) = GitManager::clone_or_open_with_options(
             remote.to_str().unwrap(),
             &path,
             Some("ghp_secret"),

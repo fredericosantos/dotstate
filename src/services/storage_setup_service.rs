@@ -258,11 +258,22 @@ impl StorageSetupService {
         .await?;
 
         match clone_result {
-            Ok((_, was_existing)) => {
+            Ok((_, was_existing, backup)) => {
                 let status = if was_existing {
-                    "Using existing repository!"
+                    "Using existing repository!".to_string()
                 } else {
-                    "Repository cloned successfully!"
+                    "Repository cloned successfully!".to_string()
+                };
+
+                // The replaced contents were kept, not deleted: tell the
+                // user where they are so they can recover or remove them.
+                let status = match backup {
+                    Some(backup) => format!(
+                        "{status}\n\nThe previous contents of the repository \
+                         path were kept at {backup:?} for recovery. Delete \
+                         that directory manually once you no longer need it."
+                    ),
+                    None => status,
                 };
 
                 setup_data.is_new_repo = false; // Cloned repos are not new
@@ -273,7 +284,7 @@ impl StorageSetupService {
                 Ok(StepResult::Continue {
                     next_step: GitHubSetupStep::DiscoveringProfiles,
                     setup_data,
-                    status_message: status.to_string(),
+                    status_message: status,
                     delay_ms: Some(600),
                 })
             }

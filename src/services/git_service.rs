@@ -484,12 +484,14 @@ impl GitService {
     ///
     /// # Returns
     ///
-    /// A tuple of (`GitManager`, `was_existing`).
+    /// A tuple of (`GitManager`, `was_existing`, `backup`), where `backup`
+    /// is the kept directory of replaced contents (`None` if nothing was
+    /// replaced).
     pub fn clone_or_open(
         remote_url: &str,
         local_path: &Path,
         token: Option<&str>,
-    ) -> Result<(GitManager, bool)> {
+    ) -> Result<(GitManager, bool, Option<std::path::PathBuf>)> {
         GitManager::clone_or_open(remote_url, local_path, token)
     }
 
