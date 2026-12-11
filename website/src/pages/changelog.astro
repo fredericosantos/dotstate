@@ -12,7 +12,7 @@ try {
 } catch {}
 
 // Version that the "current" block below describes. Update both together.
-const NOTES_VERSION = '0.4.5';
+const NOTES_VERSION = '0.5.0-fsx.1';
 if (version !== NOTES_VERSION) {
     throw new Error(`changelog.astro: Cargo.toml is v${version}, but the "current" block describes v${NOTES_VERSION}. Update the block from CHANGELOG.md.`);
 }
@@ -26,15 +26,38 @@ if (version !== NOTES_VERSION) {
     <div class="breadcrumbs reveal"><a href="/">dotstate</a> / <span>changelog</span></div>
     <h1 class="reveal">Releases.</h1>
     <p class="lede reveal">
-        Semantic versioning. Releases land on GitHub first, then Homebrew and crates.io within a few hours.
-        For the source of truth, see <a href="https://github.com/serkanyersen/dotstate/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">CHANGELOG.md</a>.
+        This fork (fredericosantos/dotstate) releases on GitHub only, with versions <code>X.Y.Z-fsx.N</code>.
+        Install a release with <code>cargo install --git https://github.com/fredericosantos/dotstate --tag &lt;version&gt; --locked --force</code>, or run <code>dotstate upgrade</code>.
+        For the source of truth, see <a href="https://github.com/fredericosantos/dotstate/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">CHANGELOG.md</a>.
     </p>
 
     <div class="release reveal">
         <div class="ver">
             <div class="tag current">v{version}</div>
-            <div class="date">2026-10-18</div>
+            <div class="date">2026-12-11</div>
             <div class="badge">current</div>
+        </div>
+        <div>
+            <h3>Layers you can move between, and no more lost files</h3>
+            <p>First release of this fork. Files can be added, removed and moved in any layer from the CLI, with no profile switch, and a full review fixed every path that could delete a stored or home file.</p>
+            <h4>Added</h4>
+            <ul>
+                <li><code>add</code> and <code>remove</code> take <code>--profile &lt;name&gt;</code>; new <code>move &lt;path&gt; --to &lt;profile|common&gt;</code> moves a file and its manifest entry between layers</li>
+                <li>Adding a folder replaces the entries of files inside it; a folder and a file inside it can no longer be tracked in different layers</li>
+            </ul>
+            <h4>Fixed</h4>
+            <ul>
+                <li>A failed backup keeps the original file; <code>remove</code> restores before it deletes; <code>add</code>, setup and sync never delete a file or repo before a copy exists</li>
+                <li>One tracking entry per home target, from the layer that wins; <code>doctor</code> checks inherited files and explains linked folders</li>
+                <li>Profile rename, delete and "Copy from", <code>deactivate</code> and <code>activate</code> counts, and the update check now uses this fork's releases</li>
+            </ul>
+        </div>
+    </div>
+
+    <div class="release reveal">
+        <div class="ver">
+            <div class="tag">v0.4.5</div>
+            <div class="date">2026-10-18</div>
         </div>
         <div>
             <h3>Packages see inheritance</h3>
