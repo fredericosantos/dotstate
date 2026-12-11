@@ -1426,6 +1426,7 @@ impl SymlinkManager {
         let mut created_count = 0;
         let mut skipped_count = 0;
         let mut adopted = false;
+        let mut profile_recorded = false;
         let mut errors = Vec::new();
 
         // Create backup session if backups are enabled
@@ -1474,6 +1475,16 @@ impl SymlinkManager {
                             );
                             // A correct link made by hand is ours from now on.
                             adopted |= self.adopt(&source, &target);
+
+                            // Adoption must record the active profile too,
+                            // not only creations: an empty active_profile
+                            // makes ensure_common_symlinks re-link files the
+                            // active profile overrides.
+                            if self.tracking.active_profile.is_empty() {
+                                self.tracking.active_profile = profile_name.to_string();
+                                profile_recorded = true;
+                            }
+
                             skipped_count += 1;
                             continue;
                         }
@@ -1520,7 +1531,7 @@ impl SymlinkManager {
             }
         }
 
-        if created_count > 0 || adopted {
+        if created_count > 0 || adopted || profile_recorded {
             self.save_tracking()?;
         }
 

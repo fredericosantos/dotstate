@@ -250,3 +250,40 @@ fn switch_rolls_back_when_a_link_fails() -> Result<()> {
     );
     Ok(())
 }
+
+// ============================================================================
+// Finding 6: adopting links must record the active profile
+// ============================================================================
+
+#[test]
+fn ensuring_adopted_links_records_the_active_profile() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("p")
+        .with_common_file(".gitconfig", "common gitconfig")
+        .with_synced_file("p", ".gitconfig", "profile gitconfig")
+        .with_env_override()
+        .build()?;
+
+    // Correct links made by hand, with no tracking and no active profile.
+    env.create_symlink_without_tracking(
+        ".gitconfig",
+        &env.profile_file_path("p", ".gitconfig"),
+    )?;
+
+    // What `dotstate sync` runs after a pull: ensure the profile's files ...
+    dotstate::services::ProfileService::ensure_profile_symlinks(&env.repo_path, "p", false)?;
+
+    // ... the correct hand-made links are adopted, and adoption must record
+    // the active profile, not only creations.
+    let tracking = env.load_tracking()?;
+    assert_eq!(
+        tracking.active_profile, "p",
+        "adopting links left active_profile empty"
+    );
+
+    // Then ensure the common files: the profile's override of .gitconfig
+    // must survive, which needs the recorded active profile.
+    dotstate::services::ProfileService::ensure_common_symlinks(&env.repo_path, false)?;
+    env.assert_symlink_points_to(".gitconfig", &env.profile_file_path("p", ".gitconfig"));
+    Ok(())
+}
