@@ -47,7 +47,9 @@ Choosing a repository mode, creating the storage repo, and creating profiles hap
 
 ## Commands
 
-### Inspect state (read-only, always safe)
+### Inspect state (safe, but not read-only)
+
+These commands may write DotState's own config file and package cache, and `packages list` / `packages check` run each package's existence check on this machine.
 
 ```bash
 dotstate profile current        # active profile name
