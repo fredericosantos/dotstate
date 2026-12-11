@@ -611,6 +611,9 @@ impl SymlinkManager {
     }
 
     /// Create a symlink, backing up any existing file
+    ///
+    /// With backups disabled, an existing real file or directory at the
+    /// target is deleted without a copy.
     fn create_symlink(
         &self,
         source: &Path,
