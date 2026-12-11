@@ -469,6 +469,7 @@ impl ProfileManifest {
     }
 
     /// Add a file to the common section
+    #[allow(dead_code)] // Live common-file paths use layer_files_mut; kept as public API
     pub fn add_common_file(&mut self, relative_path: &str) {
         let path = relative_path.to_string();
         if !self.common.synced_files.contains(&path) {
@@ -478,6 +479,7 @@ impl ProfileManifest {
     }
 
     /// Remove a file from the common section
+    #[allow(dead_code)] // Live common-file paths use layer_files_mut; kept as public API
     pub fn remove_common_file(&mut self, relative_path: &str) -> bool {
         let initial_len = self.common.synced_files.len();
         self.common.synced_files.retain(|f| f != relative_path);
@@ -805,6 +807,7 @@ impl ProfileManifest {
 
     /// Remove a package from the common section by name.
     /// Returns true if the package was found and removed.
+    #[allow(dead_code)] // Live common-package paths use direct field access; kept as public API
     pub fn remove_common_package(&mut self, name: &str) -> bool {
         let initial_len = self.common.packages.len();
         self.common.packages.retain(|p| p.name != name);
@@ -812,12 +815,14 @@ impl ProfileManifest {
     }
 
     /// Get all common packages.
+    #[allow(dead_code)] // Live common-package paths use direct field access; kept as public API
     #[must_use]
     pub fn get_common_packages(&self) -> &[Package] {
         &self.common.packages
     }
 
     /// Check if a package with the given name exists in the common section.
+    #[allow(dead_code)] // Live common-package paths use direct field access; kept as public API
     #[must_use]
     pub fn is_common_package(&self, name: &str) -> bool {
         self.common.packages.iter().any(|p| p.name == name)
