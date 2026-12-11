@@ -411,10 +411,28 @@ impl ProfileManifest {
 
     // get_synced_files method removed - access synced_files directly from ProfileInfo
 
-    /// Remove a profile from the manifest
+    /// Remove a profile from the manifest.
+    ///
+    /// Children of the removed profile are re-pointed at the removed profile's
+    /// own parent (or become roots when it had none), so `inherits` never
+    /// dangles — the same consistency `rename_profile` maintains. In a
+    /// manifest without cycles this keeps inheritance resolution valid.
     pub fn remove_profile(&mut self, name: &str) -> bool {
         let initial_len = self.profiles.len();
+        let removed_parent = self
+            .profiles
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.inherits.clone());
         self.profiles.retain(|p| p.name != name);
+        if self.profiles.len() < initial_len {
+            // Update any inherits references pointing at the removed profile.
+            for profile in &mut self.profiles {
+                if profile.inherits.as_deref() == Some(name) {
+                    profile.inherits = removed_parent.clone();
+                }
+            }
+        }
         self.profiles.len() < initial_len
     }
 
@@ -1416,6 +1434,40 @@ synced_files = [".zshrc"]
         assert!(children.contains(&"child2".to_string()));
 
         assert!(manifest.get_inheriting_profiles("standalone").is_empty());
+    }
+
+    #[test]
+    fn test_remove_profile_reparents_children_to_grandparent() {
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("root".to_string(), None);
+        manifest.add_profile_with_inherits("mid".to_string(), None, Some("root".to_string()));
+        manifest.add_profile_with_inherits("leaf".to_string(), None, Some("mid".to_string()));
+
+        assert!(manifest.remove_profile("mid"));
+
+        // The graph stays consistent: leaf inherits from mid's parent, so
+        // inheritance resolution keeps working.
+        let leaf = manifest.profiles.iter().find(|p| p.name == "leaf").unwrap();
+        assert_eq!(leaf.inherits.as_deref(), Some("root"));
+        let chain = manifest.inheritance_chain("leaf").unwrap();
+        assert_eq!(chain, vec!["leaf", "root"]);
+        manifest.validate_inheritance().unwrap();
+    }
+
+    #[test]
+    fn test_remove_root_profile_makes_children_roots() {
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("root".to_string(), None);
+        manifest.add_profile_with_inherits("child".to_string(), None, Some("root".to_string()));
+
+        assert!(manifest.remove_profile("root"));
+
+        // The removed profile had no parent, so the child becomes a root
+        // instead of pointing at a profile that no longer exists.
+        let child = manifest.profiles.iter().find(|p| p.name == "child").unwrap();
+        assert_eq!(child.inherits, None);
+        manifest.inheritance_chain("child").unwrap();
+        manifest.validate_inheritance().unwrap();
     }
 
     #[test]
