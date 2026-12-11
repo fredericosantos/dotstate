@@ -99,6 +99,8 @@ pub struct TrackedSymlink {
 /// Tracking data for all symlinks we manage
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SymlinkTracking {
+    /// Files without this field are v0 (see `crate::utils::versioned`).
+    #[serde(default)]
     pub version: u32,
     pub active_profile: String,
     pub symlinks: Vec<TrackedSymlink>,
@@ -1954,6 +1956,35 @@ mod tests {
             relative_path: path.to_string(),
             source_profile: "p".to_string(),
         }]
+    }
+
+    #[test]
+    fn test_tracking_without_version_field_loads_and_migrates() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path().join("dotstate");
+        let config_dir = temp_dir.path().join("config");
+        fs::create_dir_all(&repo_path).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        // A tracking file written before the version field existed (v0):
+        // no "version" key at all. The documented contract (versioned.rs)
+        // says such files load as v0 and migrate; without #[serde(default)]
+        // the parse fails outright and activation is dead until the user
+        // hand-edits the file.
+        fs::write(
+            config_dir.join("symlinks.json"),
+            r#"{"active_profile": "work", "symlinks": []}"#,
+        )
+        .unwrap();
+
+        let manager =
+            SymlinkManager::new_with_config_dir(repo_path, false, config_dir.clone()).unwrap();
+        assert_eq!(manager.tracking.version, CURRENT_VERSION);
+        assert_eq!(manager.tracking.active_profile, "work");
+
+        // The migration rewrote the file with the version field.
+        let on_disk = fs::read_to_string(config_dir.join("symlinks.json")).unwrap();
+        assert!(on_disk.contains("\"version\""), "{on_disk}");
     }
 
     #[test]
