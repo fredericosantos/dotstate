@@ -1,13 +1,16 @@
 //! Version checking module for `DotState`
 //!
-//! This module handles checking for new versions of `DotState` from GitHub releases
-//! and provides update information to users.
+//! This module handles checking for new versions of `DotState` from the GitHub
+//! releases of this fork (fredericosantos/dotstate), and provides update
+//! information to users. Upstream (serkanyersen/dotstate) releases are not
+//! used: upstream lacks this fork's manifest v3, so "upgrading" to it would
+//! break profiles.
 
 use std::time::Duration;
 use update_informer::{registry::GitHub, Check};
 
 /// GitHub repository owner
-const REPO_OWNER: &str = "serkanyersen";
+const REPO_OWNER: &str = "fredericosantos";
 /// GitHub repository name
 const REPO_NAME: &str = "dotstate";
 
@@ -23,10 +26,28 @@ pub struct UpdateInfo {
 }
 
 impl UpdateInfo {
-    /// Get the install.sh URL for self-update
+    /// The command that installs this release from source, the way the fork
+    /// is installed on every machine (`cargo install --git`, pinned to the tag).
     #[must_use]
-    pub fn install_script_url() -> &'static str {
-        "https://dotstate.serkan.dev/install.sh"
+    pub fn install_args(&self) -> Vec<String> {
+        [
+            "install",
+            "--git",
+            &format!("https://github.com/{REPO_OWNER}/{REPO_NAME}"),
+            "--tag",
+            &self.latest_version,
+            "--locked",
+            "--force",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+    }
+
+    /// `install_args` as one shell line, for display.
+    #[must_use]
+    pub fn install_command(&self) -> String {
+        format!("cargo {}", self.install_args().join(" "))
     }
 
     /// Get the GitHub releases URL
@@ -187,11 +208,16 @@ mod tests {
     }
 
     #[test]
-    fn test_install_script_url() {
-        let url = UpdateInfo::install_script_url();
-        assert!(url.starts_with("https://"));
-        assert!(url.contains("install.sh"));
-        assert!(url.contains("dotstate"));
+    fn test_install_command_uses_this_fork_and_the_tag() {
+        let info = UpdateInfo {
+            current_version: "0.5.0-fsx.1".to_string(),
+            latest_version: "v0.5.0-fsx.2".to_string(),
+            release_url: String::new(),
+        };
+        assert_eq!(
+            info.install_command(),
+            "cargo install --git https://github.com/fredericosantos/dotstate --tag v0.5.0-fsx.2 --locked --force"
+        );
     }
 
     #[test]
@@ -232,7 +258,7 @@ mod tests {
 
     #[test]
     fn test_repo_constants() {
-        assert_eq!(REPO_OWNER, "serkanyersen");
+        assert_eq!(REPO_OWNER, "fredericosantos");
         assert_eq!(REPO_NAME, "dotstate");
     }
 

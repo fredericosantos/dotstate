@@ -14,11 +14,13 @@ Current version: !`grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/'
 
 Parse the bump type from argument: **$1** (default: patch)
 
-- `patch`: 0.2.10 → 0.2.11
-- `minor`: 0.2.10 → 0.3.0
-- `major`: 0.2.10 → 1.0.0
+This is a fork (fredericosantos/dotstate). Its versions are `MAJOR.MINOR.PATCH-fsx.N`, so they never collide with upstream's numbers. The first fork release is `0.5.0-fsx.1`.
 
-Calculate and display the new version number.
+- `patch`: bump N: 0.5.0-fsx.1 → 0.5.0-fsx.2
+- `minor`: 0.5.0-fsx.3 → 0.6.0-fsx.1
+- `major`: 0.5.0-fsx.3 → 1.0.0-fsx.1
+
+If the current version has no `-fsx.N` suffix (for example 0.4.5), the next version is `0.5.0-fsx.1`.
 
 ## Step 2: Check for Uncommitted Code Changes
 
@@ -118,7 +120,7 @@ Example structure after update:
 Stage and commit ONLY the version bump files, don't add Co-Author attribution:
 
 ```bash
-git add Cargo.toml CHANGELOG.md
+git add Cargo.toml Cargo.lock CHANGELOG.md website/src/pages/changelog.astro
 git commit -m "chore: bump version to v{VERSION}"
 ```
 
@@ -132,7 +134,19 @@ Create an annotated tag:
 git tag -a v{VERSION} -m "Release v{VERSION}"
 ```
 
-## Step 9: Summary
+## Step 9: Publish the GitHub release (after the user pushed)
+
+The update check (`dotstate upgrade`, the TUI notice) reads this fork's **GitHub releases**, not tags. After `git push && git push --tags`:
+
+```bash
+gh release create v{VERSION} --repo fredericosantos/dotstate --title "v{VERSION}" --notes-file <file with this version's CHANGELOG section>
+```
+
+- Do not pass `--prerelease`: GitHub's "latest release" skips pre-releases, and the `-fsx.N` suffix is only a version label.
+- Publishing the release starts `.github/workflows/release.yml`, which builds and attaches the macOS and Linux binaries. The crates.io and Homebrew workflows run only on upstream.
+- Machines then update with `dotstate upgrade`, or: `cargo install --git https://github.com/fredericosantos/dotstate --tag v{VERSION} --locked --force`.
+
+## Step 10: Summary
 
 Display a summary:
 
@@ -140,6 +154,6 @@ Display a summary:
 - Commits created (list each commit made during this release)
 - Changes included (brief)
 - Git tag created
-- Remind: `git push && git push --tags` to publish
+- Remind: `git push && git push --tags`, then Step 9 (`gh release create`)
 
 Do NOT push automatically - let the user review and push manually.

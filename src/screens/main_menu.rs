@@ -672,14 +672,9 @@ impl MainMenuScreen {
                         Span::styled("• ", Style::default().fg(t.text_emphasis)),
                         Span::styled("Or: ", t.text_style()),
                         Span::styled(
-                            "cargo install dotstate --force",
+                            update_info.install_command(),
                             Style::default().fg(t.primary),
                         ),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("• ", Style::default().fg(t.text_emphasis)),
-                        Span::styled("Or: ", t.text_style()),
-                        Span::styled("brew upgrade dotstate", Style::default().fg(t.primary)),
                     ]),
                 ];
                 return Text::from(lines);
@@ -1071,23 +1066,15 @@ impl MainMenuScreen {
         );
         let content = format!(
             "{} New version available: {} → {}\n\n\
-            Update options:\n\n\
-            1. Using install script:\n\
-            curl -fsSL {} | bash\n\n\
-            2. Using Cargo:\n\
-            cargo install dotstate --force\n\n\
-            3. Using Homebrew:\n\
-            brew upgrade dotstate\n\n\
-            Visit release page for details.",
+            To update, run:\n\n\
+            {}\n\n\
+            or: dotstate upgrade\n\n\
+            Release notes: {}",
             self.icons.update(),
             info.current_version,
             info.latest_version,
-            info.release_url
-                .replace("/releases/tag/", "/releases/download/")
-                .replace(
-                    &info.latest_version,
-                    &format!("{}/install.sh", info.latest_version)
-                )
+            info.install_command(),
+            info.release_url,
         );
         (title, content)
     }
