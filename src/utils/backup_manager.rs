@@ -26,15 +26,14 @@ impl BackupManager {
         Ok(Self { backup_root })
     }
 
-    /// Create a new timestamped backup directory for a sync operation
+    /// Path of a new timestamped backup session. The folder itself is created
+    /// by the first backup into it (see `backup_path`).
     pub fn create_backup_session(&self) -> Result<PathBuf> {
         // Use filesystem-safe timestamp (':' is invalid on some platforms/filesystems).
         let timestamp = Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
-        let session_dir = self.backup_root.join(&timestamp);
-
-        fs::create_dir_all(&session_dir).context("Failed to create backup session directory")?;
-
-        Ok(session_dir)
+        // The folder is created by the first `backup_path` call, so a run that
+        // replaces no file leaves no empty session behind.
+        Ok(self.backup_root.join(&timestamp))
     }
 
     /// Backup a file or directory to the backup session directory
@@ -114,7 +113,12 @@ mod tests {
         assert!(session.is_ok(), "session error: {:?}", session.err());
 
         let session_path = session.unwrap();
-        assert!(session_path.exists());
+        // Nothing backed up yet: no folder on disk.
+        assert!(!session_path.exists());
+        // The first backup creates it.
+        let file = temp_dir.path().join("f.txt");
+        fs::write(&file, "x").unwrap();
+        manager.backup_path(&session_path, &file, "f.txt").unwrap();
         assert!(session_path.is_dir());
 
         // Check that the directory name matches the timestamp format
