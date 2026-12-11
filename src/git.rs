@@ -1335,57 +1335,6 @@ impl GitManager {
         Ok(())
     }
 
-    /// Update the token embedded in a remote URL
-    ///
-    /// This is useful when the user updates their GitHub token - the remote URL
-    /// needs to be updated to use the new token for authentication.
-    ///
-    /// # Arguments
-    /// * `remote_name` - Name of the remote (usually "origin")
-    /// * `new_token` - The new token to embed in the URL
-    pub fn update_remote_token(&mut self, remote_name: &str, new_token: &str) -> Result<()> {
-        let remote = self
-            .repo
-            .find_remote(remote_name)
-            .with_context(|| format!("Remote '{remote_name}' not found"))?;
-
-        let current_url = remote
-            .url()
-            .map_err(|_| anyhow::anyhow!("Remote '{remote_name}' has no URL"))?;
-
-        // Build new URL with updated token
-        let new_url = if current_url.starts_with("https://") {
-            // Check if there's already a token in the URL
-            if let Some(at_pos) = current_url.find('@') {
-                // Replace existing token: https://old_token@github.com/... -> https://new_token@github.com/...
-                let host_and_path = &current_url[at_pos + 1..];
-                format!("https://{new_token}@{host_and_path}")
-            } else {
-                // No token in URL, insert after https://
-                current_url.replacen("https://", &format!("https://{new_token}@"), 1)
-            }
-        } else {
-            // Not HTTPS, can't embed token
-            return Err(anyhow::anyhow!(
-                "Cannot update token for non-HTTPS remote URL: {current_url}"
-            ));
-        };
-
-        // Delete and recreate remote with new URL
-        self.repo
-            .remote_delete(remote_name)
-            .with_context(|| format!("Failed to delete remote '{remote_name}'"))?;
-
-        self.repo
-            .remote(remote_name, &new_url)
-            .with_context(|| format!("Failed to recreate remote '{remote_name}' with new URL"))?;
-
-        // Reconfigure tracking
-        self.configure_remote_tracking(remote_name)?;
-
-        Ok(())
-    }
-
     /// Configure remote tracking for the current branch
     fn configure_remote_tracking(&self, remote_name: &str) -> Result<()> {
         // Get current branch (should be main)
@@ -2534,5 +2483,45 @@ mod tests {
             !mgr.remote_has_branch("origin", "other", None).unwrap(),
             "a branch the remote does not have must not match"
         );
+    }
+
+    /// With `embed_credentials = false` the clone must not put the token
+    /// into the origin URL; push/pull then authenticate with the token
+    /// directly (via callbacks). This is what the setup flow relies on when
+    /// `embed_credentials_in_url` is disabled.
+    #[test]
+    fn test_clone_without_embedding_keeps_origin_clean() {
+        let tmp = TempDir::new().unwrap();
+        let remote = tmp.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git_cmd(&remote, &["init", "--bare", "-b", "main"]);
+
+        // Seed one commit so the clone has content to check out.
+        let seed = tmp.path().join("seed");
+        git_cmd(tmp.path(), &["clone", remote.to_str().unwrap(), "seed"]);
+        git_cmd(&seed, &["config", "user.name", "Test"]);
+        git_cmd(&seed, &["config", "user.email", "test@example.com"]);
+        git_cmd(&seed, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::write(seed.join("a.txt"), "a\n").unwrap();
+        git_cmd(&seed, &["add", "."]);
+        git_cmd(&seed, &["commit", "-m", "seed"]);
+        git_cmd(&seed, &["push", "-u", "origin", "main"]);
+
+        let path = tmp.path().join("clone");
+        let (mgr, was_existing) = GitManager::clone_or_open_with_options(
+            remote.to_str().unwrap(),
+            &path,
+            Some("ghp_secret"),
+            false,
+        )
+        .unwrap();
+
+        assert!(!was_existing);
+        let origin = mgr.get_remote_url("origin").unwrap();
+        assert!(
+            !origin.contains("ghp_secret"),
+            "origin must not contain the token: {origin}"
+        );
+        assert_eq!(origin, remote.to_str().unwrap());
     }
 }

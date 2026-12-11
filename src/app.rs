@@ -1220,13 +1220,18 @@ impl App {
                             github.token = Some(token.clone());
                         }
 
-                        // Update the git remote URL with new token
+                        // Update the git remote URL with the new token,
+                        // honouring the embed_credentials_in_url setting
+                        // (same path as the settings toggle).
                         if self.config.repo_path.exists() {
+                            let embed = self.config.embed_credentials_in_url;
                             match crate::git::GitManager::open_or_init(&self.config.repo_path) {
                                 Ok(mut git_manager) => {
-                                    if let Err(e) =
-                                        git_manager.update_remote_token("origin", &token)
-                                    {
+                                    if let Err(e) = git_manager.update_remote_credentials(
+                                        "origin",
+                                        Some(&token),
+                                        embed,
+                                    ) {
                                         // Non-fatal: log warning but continue
                                         warn!("Failed to update remote URL with new token: {}", e);
                                     }

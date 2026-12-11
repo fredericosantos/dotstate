@@ -92,6 +92,9 @@ impl StorageSetupService {
         let repo_path = config.repo_path.clone();
         let default_branch = config.default_branch.clone();
         let active_profile = config.active_profile.clone();
+        // The setup must honour the same credential-embedding setting as
+        // the rest of the app (clone origin, push/pull auth).
+        let embed_credentials = config.embed_credentials_in_url;
         let setup_data_clone = setup_data.clone();
 
         runtime.spawn(async move {
@@ -101,6 +104,7 @@ impl StorageSetupService {
                 repo_path,
                 default_branch,
                 active_profile,
+                embed_credentials,
             )
             .await;
             let _ = sender.send(result);
@@ -116,12 +120,15 @@ impl StorageSetupService {
         repo_path: PathBuf,
         default_branch: String,
         active_profile: String,
+        embed_credentials: bool,
     ) -> Result<StepResult> {
         match step {
             GitHubSetupStep::Connecting => Self::handle_connecting(setup_data).await,
             GitHubSetupStep::ValidatingToken => Self::handle_validating_token(setup_data).await,
             GitHubSetupStep::CheckingRepo => Self::handle_checking_repo(setup_data).await,
-            GitHubSetupStep::CloningRepo => Self::handle_cloning_repo(setup_data, &repo_path).await,
+            GitHubSetupStep::CloningRepo => {
+                Self::handle_cloning_repo(setup_data, &repo_path, embed_credentials).await
+            }
             GitHubSetupStep::CreatingRepo => Self::handle_creating_repo(setup_data).await,
             GitHubSetupStep::InitializingRepo => {
                 Self::handle_initializing_repo(
@@ -129,6 +136,7 @@ impl StorageSetupService {
                     &repo_path,
                     &default_branch,
                     &active_profile,
+                    embed_credentials,
                 )
                 .await
             }
@@ -222,6 +230,7 @@ impl StorageSetupService {
     async fn handle_cloning_repo(
         mut setup_data: GitHubSetupData,
         repo_path: &Path,
+        embed_credentials: bool,
     ) -> Result<StepResult> {
         let username = match setup_data.username.as_ref() {
             Some(u) => u.clone(),
@@ -243,7 +252,12 @@ impl StorageSetupService {
         let repo_path_clone = repo_path.to_path_buf();
         let token = setup_data.token.clone();
         let clone_result = tokio::task::spawn_blocking(move || {
-            GitManager::clone_or_open(&remote_url, &repo_path_clone, Some(&token))
+            GitManager::clone_or_open_with_options(
+                &remote_url,
+                &repo_path_clone,
+                Some(&token),
+                embed_credentials,
+            )
         })
         .await?;
 
@@ -320,6 +334,7 @@ impl StorageSetupService {
         repo_path: &Path,
         default_branch: &str,
         active_profile: &str,
+        embed_credentials: bool,
     ) -> Result<StepResult> {
         let username = match setup_data.username.as_ref() {
             Some(u) => u.clone(),
@@ -356,6 +371,7 @@ impl StorageSetupService {
                 &token,
                 &default_branch_clone,
                 &active_profile_clone,
+                embed_credentials,
             )
         })
         .await?;
@@ -391,13 +407,14 @@ impl StorageSetupService {
         token: &str,
         default_branch: &str,
         active_profile: &str,
+        embed_credentials: bool,
     ) -> Result<String> {
         std::fs::create_dir_all(repo_path).context("Failed to create repository directory")?;
 
         let mut git_mgr = GitManager::open_or_init(repo_path)?;
 
         // Add remote
-        let remote_url = format!("https://{token}@github.com/{username}/{repo_name}.git");
+        let remote_url = Self::origin_url(username, repo_name, token, embed_credentials);
         git_mgr.add_remote("origin", &remote_url)?;
 
         // Create initial commit
@@ -450,6 +467,19 @@ impl StorageSetupService {
         }
 
         Ok(default_profile_name)
+    }
+
+    /// Build the origin URL for a newly created repository.
+    ///
+    /// With `embed_credentials` the token goes into the URL (the setting
+    /// `embed_credentials_in_url`); otherwise the URL stays clean and push,
+    /// pull and remote checks authenticate with the token directly.
+    fn origin_url(username: &str, repo_name: &str, token: &str, embed_credentials: bool) -> String {
+        if embed_credentials {
+            format!("https://{token}@github.com/{username}/{repo_name}.git")
+        } else {
+            format!("https://github.com/{username}/{repo_name}.git")
+        }
     }
 
     /// Integrate remote commits before the setup push.
@@ -844,6 +874,23 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The origin URL of a newly created repository must follow the
+    /// `embed_credentials_in_url` setting: with embedding the token goes
+    /// into the URL; without it the URL stays clean and push/pull
+    /// authenticate with the token directly.
+    #[test]
+    fn test_origin_url_respects_embed_flag() {
+        let embedded = StorageSetupService::origin_url("user", "repo", "ghp_secret", true);
+        assert_eq!(embedded, "https://ghp_secret@github.com/user/repo.git");
+
+        let clean = StorageSetupService::origin_url("user", "repo", "ghp_secret", false);
+        assert_eq!(clean, "https://github.com/user/repo.git");
+        assert!(
+            !clean.contains("ghp_secret"),
+            "the clean URL must not contain the token"
+        );
     }
 
     /// Creates an empty bare remote and returns its path.
