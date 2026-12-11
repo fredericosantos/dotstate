@@ -50,18 +50,22 @@ preset = <span class="k">"vim"</span>  <span class="c"># "standard" | "vim" | "e
 <pre class="reveal"><code><span class="k">[keymap]</span>
 preset = <span class="k">"vim"</span>
 
-<span class="k">[keymap.bindings]</span>
 <span class="c"># keep vim's hjkl, but rebind quit to Ctrl+Q</span>
-quit = <span class="k">"ctrl+q"</span>
-<span class="c"># multiple keys can bind to the same action</span>
-toggle_help = [<span class="k">"?"</span>, <span class="k">"F1"</span>]</code></pre>
+[[keymap.overrides]]
+key = <span class="k">"ctrl+q"</span>
+action = <span class="k">"quit"</span>
+
+<span class="c"># one key per override — repeat entries to bind more keys</span>
+[[keymap.overrides]]
+key = <span class="k">"F1"</span>
+action = <span class="k">"help"</span></code></pre>
 
     <h2 class="reveal">Supported key <span class="moss">syntax</span></h2>
     <ul class="reveal">
         <li><strong>Single characters:</strong> <code>"j"</code>, <code>"G"</code>, <code>"/"</code></li>
         <li><strong>Named keys:</strong> <code>"enter"</code>, <code>"esc"</code>, <code>"tab"</code>, <code>"up"</code>, <code>"down"</code>, <code>"home"</code>, <code>"end"</code>, <code>"pgup"</code>, <code>"pgdn"</code>, <code>"space"</code>, <code>"backspace"</code>, <code>"delete"</code>, <code>"F1"</code>–<code>"F12"</code></li>
         <li><strong>Modifiers:</strong> <code>ctrl+</code>, <code>alt+</code>, <code>shift+</code> — combine with a character or named key</li>
-        <li><strong>Lists:</strong> pass an array of keys to bind several at once</li>
+        <li><strong>One key per override:</strong> each <code>[[keymap.overrides]]</code> entry maps a single <code>key</code> to a single <code>action</code>; repeat entries to bind several keys to the same action</li>
     </ul>
 
     <h2 class="reveal">See what's bound right now</h2>
