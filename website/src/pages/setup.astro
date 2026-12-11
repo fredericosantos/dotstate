@@ -61,11 +61,11 @@ import DocsLayout from '../layouts/DocsLayout.astro';
     </ul>
 
     <h2 class="reveal">Bring-your-own mode</h2>
-    <p class="reveal">Pick this if you already have a dotfiles repo anywhere, or if you'd rather not give dotstate a token. Provide the clone URL — SSH or HTTPS — and dotstate clones into <code>~/.config/dotstate/storage/</code>.</p>
-<pre class="reveal"><code><span class="c"># Any of these work:</span>
-git@github.com:you/dotfiles.git
-https://gitlab.com/you/dotfiles.git
-https://git.selfhosted.example/you/dotfiles.git</code></pre>
+    <p class="reveal">Pick this if you already have a dotfiles repo anywhere, or if you'd rather not give dotstate a token. dotstate doesn't clone for you: clone the repo yourself first, then paste its local path. The field is pre-filled with <code>~/.config/dotstate/storage</code>, and dotstate validates that the path is a git repository with an <code>origin</code> remote.</p>
+<pre class="reveal"><code><span class="c"># Clone it yourself first — any git host works:</span>
+git clone git@github.com:you/dotfiles.git ~/.config/dotstate/storage
+<span class="c"># Then paste the path into dotstate:</span>
+~/.config/dotstate/storage</code></pre>
     <p class="reveal">Your system's git credentials are used for push and pull, just as they are for any other repo.</p>
 
     <h2 class="reveal">Create your first <span class="moss">profile</span></h2>
