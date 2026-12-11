@@ -755,8 +755,17 @@ impl SymlinkManager {
                                         ) {
                                             Ok(backup) => backup_path = Some(backup),
                                             Err(e) => {
-                                                warn!("Failed to backup file pointed to by symlink {:?}: {}", target, e);
-                                                // Continue anyway - we'll still remove the symlink
+                                                // Never displace what we could not back up:
+                                                // leave the symlink in place.
+                                                return Ok(SymlinkOperation {
+                                                    source: source.to_path_buf(),
+                                                    target: target.to_path_buf(),
+                                                    backup: None,
+                                                    status: OperationStatus::Failed(format!(
+                                                        "Backup of the file behind {target:?} failed ({e}); the symlink was left in place"
+                                                    )),
+                                                    timestamp,
+                                                });
                                             }
                                         }
                                     }
@@ -769,14 +778,23 @@ impl SymlinkManager {
                         format!("Failed to remove existing symlink: {target:?}")
                     })?;
                 } else if metadata.is_file() || metadata.is_dir() {
-                    // It's a real file or directory, back it up
+                    // It's a real file or directory: back it up before removing
+                    // it. If the backup fails, refuse to touch the file:
+                    // deleting it would destroy the user's only copy.
                     if let Some(ref session) = self.backup_session {
                         if let Some(ref backup_mgr) = self.backup_manager {
                             match backup_mgr.backup_path(session, target, relative_name) {
                                 Ok(backup) => backup_path = Some(backup),
                                 Err(e) => {
-                                    warn!("Failed to backup {:?}: {}", target, e);
-                                    // Continue anyway - we'll still remove/replace the file
+                                    return Ok(SymlinkOperation {
+                                        source: source.to_path_buf(),
+                                        target: target.to_path_buf(),
+                                        backup: None,
+                                        status: OperationStatus::Failed(format!(
+                                            "Backup of {target:?} failed ({e}); the file was left untouched"
+                                        )),
+                                        timestamp,
+                                    });
                                 }
                             }
                         }
