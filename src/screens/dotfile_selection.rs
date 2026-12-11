@@ -1265,28 +1265,10 @@ impl DotfileSelectionScreen {
                             }
 
                             // Get profiles to cleanup from validation
-                            // Include both auto-resolvable (same content) AND forced (different content) profiles
-                            let profiles_to_cleanup = self
-                                .state
-                                .move_validation
-                                .as_ref()
-                                .map(|v| {
-                                    let mut profiles = v.profiles_to_cleanup.clone();
-                                    // When user confirms/forces, also include profiles with different content
-                                    for conflict in &v.conflicts {
-                                        if let crate::utils::MoveToCommonConflict::DifferentContentInProfile {
-                                            profile_name,
-                                            ..
-                                        } = conflict
-                                        {
-                                            if !profiles.contains(profile_name) {
-                                                profiles.push(profile_name.clone());
-                                            }
-                                        }
-                                    }
-                                    profiles
-                                })
-                                .unwrap_or_default();
+                            // Include both auto-resolvable (same content) AND forced
+                            // (different content, missing copy) profiles
+                            let profiles_to_cleanup =
+                                move_cleanup_profiles(self.state.move_validation.as_ref());
 
                             let action = ScreenAction::MoveToCommon {
                                 file_index: idx,
@@ -1335,28 +1317,10 @@ impl DotfileSelectionScreen {
                         }
 
                         // Get profiles to cleanup from validation
-                        // Include both auto-resolvable (same content) AND forced (different content) profiles
-                        let profiles_to_cleanup = self
-                            .state
-                            .move_validation
-                            .as_ref()
-                            .map(|v| {
-                                let mut profiles = v.profiles_to_cleanup.clone();
-                                // When user forces, also include profiles with different content
-                                for conflict in &v.conflicts {
-                                    if let crate::utils::MoveToCommonConflict::DifferentContentInProfile {
-                                        profile_name,
-                                        ..
-                                    } = conflict
-                                    {
-                                        if !profiles.contains(profile_name) {
-                                            profiles.push(profile_name.clone());
-                                        }
-                                    }
-                                }
-                                profiles
-                            })
-                            .unwrap_or_default();
+                        // Include both auto-resolvable (same content) AND forced
+                        // (different content, missing copy) profiles
+                        let profiles_to_cleanup =
+                            move_cleanup_profiles(self.state.move_validation.as_ref());
 
                         let action = ScreenAction::MoveToCommon {
                             file_index: idx,
@@ -1505,6 +1469,7 @@ impl DotfileSelectionScreen {
                 matches!(
                     c,
                     crate::utils::MoveToCommonConflict::DifferentContentInProfile { .. }
+                        | crate::utils::MoveToCommonConflict::MissingCopyInProfile { .. }
                         | crate::utils::MoveToCommonConflict::PathHierarchyConflict { .. }
                 )
             });
@@ -1536,9 +1501,19 @@ impl DotfileSelectionScreen {
 
         // Message
         let msg = if is_moving_to_common {
-            format!(
+            let mut msg = format!(
                 "Move '{dotfile_name}' to common files?\nIt will become available to all profiles."
-            )
+            );
+            // Name the copies the confirm will delete, so nothing goes silently.
+            if let Some(v) = &self.state.move_validation {
+                if !v.profiles_to_cleanup.is_empty() {
+                    msg.push_str(&format!(
+                        "\n\nAlso delete the identical copies in: {}.",
+                        v.profiles_to_cleanup.join(", ")
+                    ));
+                }
+            }
+            msg
         } else {
             format!(
                 "Move '{dotfile_name}' back to profile?\nIt will no longer be available to other profiles."
@@ -1580,29 +1555,34 @@ impl DotfileSelectionScreen {
         let mut conflict_lines = Vec::new();
         if let Some(ref validation) = self.state.move_validation {
             for conflict in &validation.conflicts {
-                if let crate::utils::MoveToCommonConflict::DifferentContentInProfile {
-                    profile_name,
-                    size_diff,
-                } = conflict
-                {
-                    let size_text = if let Some((size1, size2)) = size_diff {
-                        format!(" ({} vs {})", format_size(*size1), format_size(*size2))
-                    } else {
-                        String::new()
-                    };
-                    conflict_lines.push(format!("  • {profile_name}{size_text}"));
+                match conflict {
+                    crate::utils::MoveToCommonConflict::DifferentContentInProfile {
+                        profile_name,
+                        size_diff,
+                    } => {
+                        let size_text = if let Some((size1, size2)) = size_diff {
+                            format!(" ({} vs {})", format_size(*size1), format_size(*size2))
+                        } else {
+                            String::new()
+                        };
+                        conflict_lines
+                            .push(format!("  • {profile_name} — different content{size_text}"));
+                    }
+                    crate::utils::MoveToCommonConflict::MissingCopyInProfile { profile_name } => {
+                        conflict_lines.push(format!("  • {profile_name} — (no local copy)"));
+                    }
+                    _ => {}
                 }
             }
         }
 
         let conflict_list = conflict_lines.join("\n");
         let msg = format!(
-            "⚠ \"{dotfile_name}\" exists in other profiles with DIFFERENT\n\
-            content:\n\n{conflict_list}\n\n\
-            If you proceed, their versions will be DELETED and\n\
-            replaced with the common version.\n\n\
-            Tip: To preserve different configs, remove them from\n\
-            sync first in each profile."
+            "⚠ \"{dotfile_name}\" also exists in other profiles:\n\n{conflict_list}\n\n\
+            If you proceed, those copies will be DELETED from sync\n\
+            and replaced with the common version.\n\n\
+            Tip: To keep them, remove the file from sync in those\n\
+            profiles first."
         );
 
         let k = |a| config.keymap.get_key_display_for_action(a);
@@ -1612,7 +1592,7 @@ impl DotfileSelectionScreen {
             k(crate::keymap::Action::Quit)
         );
 
-        let dialog = Dialog::new("Content Differs", &msg)
+        let dialog = Dialog::new("Copies in Other Profiles", &msg)
             // .height(40)
             .variant(DialogVariant::Warning)
             .footer(&footer_text);
@@ -2298,6 +2278,33 @@ fn apply_remove_change(
     }
 }
 
+/// The profiles whose stored copies a confirmed move deletes.
+///
+/// Identical copies are always in the list (the plain dialog names them);
+/// different-content and missing-copy profiles join only once the user has
+/// confirmed or forced the named warning dialog.
+fn move_cleanup_profiles(validation: Option<&crate::utils::MoveToCommonValidation>) -> Vec<String> {
+    let Some(v) = validation else {
+        return Vec::new();
+    };
+    let mut profiles = v.profiles_to_cleanup.clone();
+    for conflict in &v.conflicts {
+        let name = match conflict {
+            crate::utils::MoveToCommonConflict::DifferentContentInProfile {
+                profile_name, ..
+            }
+            | crate::utils::MoveToCommonConflict::MissingCopyInProfile { profile_name } => {
+                profile_name
+            }
+            _ => continue,
+        };
+        if !profiles.contains(name) {
+            profiles.push(name.clone());
+        }
+    }
+    profiles
+}
+
 fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes}B")
@@ -2617,6 +2624,38 @@ mod tests {
         assert!(!entry.is_common);
         assert_eq!(entry.inherited_from, None);
         assert!(!screen.state.selected_for_sync.contains(&0));
+    }
+
+    #[test]
+    fn move_cleanup_profiles_lists_identical_and_confirmed_conflict_copies() {
+        use crate::utils::{MoveToCommonConflict, MoveToCommonValidation};
+
+        let validation = MoveToCommonValidation {
+            can_proceed: false,
+            conflicts: vec![
+                MoveToCommonConflict::SameContentInProfile {
+                    profile_name: "air".to_string(),
+                },
+                MoveToCommonConflict::DifferentContentInProfile {
+                    profile_name: "linux".to_string(),
+                    size_diff: None,
+                },
+                MoveToCommonConflict::MissingCopyInProfile {
+                    profile_name: "server".to_string(),
+                },
+            ],
+            all_auto_resolvable: false,
+            profiles_to_cleanup: vec!["air".to_string()],
+        };
+
+        // A confirmed move deletes identical copies, and the named
+        // different-content and missing-copy ones too.
+        assert_eq!(
+            move_cleanup_profiles(Some(&validation)),
+            vec!["air", "linux", "server"]
+        );
+
+        assert!(move_cleanup_profiles(None).is_empty());
     }
 
     #[test]

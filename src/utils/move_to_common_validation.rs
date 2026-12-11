@@ -21,6 +21,11 @@ pub enum MoveToCommonConflict {
         /// Size difference if any (for display purposes)
         size_diff: Option<(u64, u64)>,
     },
+    /// The file is tracked in another profile but has no copy on this disk
+    /// (synced on another machine, or deleted by hand). Dropping the entry
+    /// would silently lose a copy that exists somewhere, so it needs a
+    /// named confirmation like different content.
+    MissingCopyInProfile { profile_name: String },
     /// Path hierarchy conflict - the file being moved is a parent/child of a path in another profile
     PathHierarchyConflict {
         profile_name: String,
@@ -151,10 +156,10 @@ pub fn validate_move_to_common(
                     }
                 }
             } else {
-                // File is in manifest but doesn't exist on disk - treat as same content
-                // (likely was synced on another machine)
-                profiles_to_cleanup.push(profile.name.clone());
-                conflicts.push(MoveToCommonConflict::SameContentInProfile {
+                // Tracked in the manifest but no copy on this disk: dropping
+                // the entry could lose a copy that exists on another machine,
+                // so this is a blocking, named conflict — never auto-cleaned.
+                conflicts.push(MoveToCommonConflict::MissingCopyInProfile {
                     profile_name: profile.name.clone(),
                 });
             }
@@ -176,6 +181,7 @@ pub fn validate_move_to_common(
         matches!(
             c,
             MoveToCommonConflict::DifferentContentInProfile { .. }
+                | MoveToCommonConflict::MissingCopyInProfile { .. }
                 | MoveToCommonConflict::PathHierarchyConflict { .. }
         )
     });
@@ -539,6 +545,45 @@ mod tests {
             result.conflicts[0],
             MoveToCommonConflict::DifferentContentInProfile { .. }
         ));
+        assert!(!result.all_auto_resolvable);
+    }
+
+    #[test]
+    fn test_validate_move_to_common_missing_copy_is_blocking() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path();
+
+        // profile_a has the file; profile_b tracks it but has no copy on
+        // this disk (synced on another machine, or deleted by hand).
+        let profile_a = repo_path.join("profile_a");
+        let profile_b = repo_path.join("profile_b");
+        fs::create_dir_all(&profile_a).unwrap();
+        fs::create_dir_all(&profile_b).unwrap();
+        fs::write(profile_a.join(".tmux.conf"), b"profile a content").unwrap();
+
+        let mut manifest = crate::utils::ProfileManifest::default();
+        manifest.add_profile("profile_a".to_string(), None);
+        manifest.add_profile("profile_b".to_string(), None);
+        manifest
+            .update_synced_files("profile_a", vec![".tmux.conf".to_string()])
+            .unwrap();
+        manifest
+            .update_synced_files("profile_b", vec![".tmux.conf".to_string()])
+            .unwrap();
+        manifest.save(repo_path).unwrap();
+
+        let result = validate_move_to_common(repo_path, "profile_a", ".tmux.conf").unwrap();
+
+        // Dropping an entry with no local copy can lose a copy that exists
+        // elsewhere: blocking, named explicitly, never auto-cleaned.
+        assert!(!result.can_proceed);
+        assert_eq!(result.conflicts.len(), 1);
+        assert!(matches!(
+            result.conflicts[0],
+            MoveToCommonConflict::MissingCopyInProfile { ref profile_name }
+                if profile_name == "profile_b"
+        ));
+        assert!(result.profiles_to_cleanup.is_empty());
         assert!(!result.all_auto_resolvable);
     }
 }
