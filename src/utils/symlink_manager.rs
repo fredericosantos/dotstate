@@ -776,7 +776,8 @@ impl SymlinkManager {
         })
     }
 
-    /// Remove a symlink, restoring backup if it exists, or copying from repo if no backup
+    /// Remove a symlink, restoring the repo copy first (source of truth) and
+    /// falling back to the backup only when the repo file is gone.
     fn remove_symlink_with_restore(&self, tracked: &TrackedSymlink) -> Result<SymlinkOperation> {
         let timestamp = Utc::now();
         info!("Removing symlink: {:?}", tracked.target);
@@ -978,7 +979,8 @@ impl SymlinkManager {
         })
     }
 
-    /// Remove a symlink, restoring backup if it exists (legacy method, calls `remove_symlink_with_restore`)
+    /// Remove a symlink, restoring the repo copy first and the backup only as
+    /// a last resort (legacy method, calls `remove_symlink_with_restore`)
     fn remove_symlink(&self, tracked: &TrackedSymlink) -> Result<SymlinkOperation> {
         self.remove_symlink_with_restore(tracked)
     }
@@ -1007,8 +1009,6 @@ impl SymlinkManager {
     }
 
     /// Get the currently active profile name
-    /// Get the currently active profile name
-    #[allow(dead_code)] // Kept for potential future use in CLI or programmatic access
     #[must_use]
     pub fn get_active_profile(&self) -> Option<&str> {
         if self.tracking.active_profile.is_empty() {
@@ -1422,8 +1422,9 @@ impl SymlinkManager {
 
     /// Remove a specific symlink from tracking without affecting other symlinks.
     ///
-    /// This is a surgical operation that only updates the tracking data for a single file,
-    /// unlike `deactivate_profile` which removes all symlinks for a profile.
+    /// This is a surgical operation that only updates the tracking data for a
+    /// single file, unlike `deactivate_profile_with_restore`, which removes
+    /// every symlink (profile and common alike).
     ///
     /// # Arguments
     ///
