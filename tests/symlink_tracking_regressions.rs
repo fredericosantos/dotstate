@@ -189,7 +189,12 @@ fn renaming_an_inactive_parent_updates_links_inherited_by_the_active_child() -> 
         "macos2",
         false,
     )?;
-    assert_eq!(new_name, "macos2");
+    assert_eq!(new_name.name, "macos2");
+    assert!(
+        new_name.symlink_error.is_none(),
+        "rename reported a symlink warning: {:?}",
+        new_name.symlink_error
+    );
 
     // The inherited link must point into the renamed folder, not dangle.
     env.assert_symlink_points_to(".vimrc", &env.profile_file_path("macos2", ".vimrc"));

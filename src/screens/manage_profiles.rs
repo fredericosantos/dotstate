@@ -49,7 +49,7 @@ pub enum ProfileAction {
         name: String,
         description: Option<String>,
         inherits: Option<String>,
-        copy_from: Option<usize>,
+        copy_from: Option<String>,
     },
     /// Switch to a different profile
     SwitchProfile { name: String },
@@ -212,7 +212,7 @@ impl ManageProfilesScreen {
         name: &str,
         description: Option<String>,
         inherits: Option<String>,
-        copy_from: Option<usize>,
+        copy_from: Option<String>,
     ) -> Result<ActionResult> {
         info!("Creating profile: {} (inherits: {:?})", name, inherits);
 
@@ -336,15 +336,15 @@ impl ManageProfilesScreen {
             new_name,
             config.backup_enabled,
         ) {
-            Ok(sanitized_name) => {
-                info!(
-                    "Profile renamed from '{}' to '{}'",
-                    old_name, sanitized_name
-                );
+            Ok(outcome) => {
+                info!("Profile renamed from '{}' to '{}'", old_name, outcome.name);
 
-                // Update config if this was the active profile
+                // Update config if this was the active profile. The rename is
+                // already persisted even when the symlink warning below is set:
+                // the config must follow the new name, or every later operation
+                // fails with "not found".
                 if is_active {
-                    config.active_profile = sanitized_name.clone();
+                    config.active_profile = outcome.name.clone();
                     if let Err(e) = config.save(config_path) {
                         error!("Failed to save config after profile rename: {}", e);
                         return Ok(ActionResult::ShowDialog {
@@ -360,10 +360,21 @@ impl ManageProfilesScreen {
                     warn!("Failed to refresh profiles after rename: {}", e);
                 }
 
-                Ok(ActionResult::ShowToast {
-                    message: format!("Profile renamed to '{sanitized_name}'"),
-                    variant: crate::widgets::ToastVariant::Success,
-                })
+                match outcome.symlink_error {
+                    Some(e) => Ok(ActionResult::ShowDialog {
+                        title: "Warning".to_string(),
+                        content: format!(
+                            "Profile renamed to '{}', but its symlinks could not be \
+                             updated: {e}. Run 'dotstate activate' to recreate them.",
+                            outcome.name
+                        ),
+                        variant: DialogVariant::Warning,
+                    }),
+                    None => Ok(ActionResult::ShowToast {
+                        message: format!("Profile renamed to '{}'", outcome.name),
+                        variant: crate::widgets::ToastVariant::Success,
+                    }),
+                }
             }
             Err(e) => {
                 error!(
@@ -1465,7 +1476,16 @@ impl Screen for ManageProfilesScreen {
                                                         .get(idx)
                                                         .map(|p| p.name.clone())
                                                 });
-                                            let copy_from = self.state.create_copy_from;
+                                            // Resolve the copy source to a name here: the
+                                            // picker indexes the tree-ordered list, which is
+                                            // not the manifest order the service used to read.
+                                            let copy_from =
+                                                self.state.create_copy_from.and_then(|idx| {
+                                                    self.state
+                                                        .profiles
+                                                        .get(idx)
+                                                        .map(|p| p.name.clone())
+                                                });
 
                                             // Reset state
                                             self.state.popup_type = ProfilePopupType::None;
