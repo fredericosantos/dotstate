@@ -143,7 +143,7 @@ gh release create v{VERSION} --repo fredericosantos/dotstate --title "v{VERSION}
 ```
 
 - Do not pass `--prerelease`: GitHub's "latest release" skips pre-releases, and the `-fsx.N` suffix is only a version label.
-- Publishing the release starts `.github/workflows/release.yml`, which builds and attaches the macOS and Linux binaries. The crates.io and Homebrew workflows run only on upstream.
+- All GitHub Actions workflows are disabled in this fork, so publishing a release builds no binaries; machines install from source with the command below. To attach binaries to a release, run `gh workflow enable release.yml --repo fredericosantos/dotstate` before publishing, then disable it again.
 - Machines then update with `dotstate upgrade`, or: `cargo install --git https://github.com/fredericosantos/dotstate --tag v{VERSION} --locked --force`.
 
 ## Step 10: Summary
