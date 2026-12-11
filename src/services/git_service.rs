@@ -187,6 +187,14 @@ impl GitService {
                     warn!("Failed to get ahead/behind count: {}", e);
                 }
             }
+        } else {
+            // A repo without a remote is misconfigured, not synchronised:
+            // record it instead of leaving the status empty (the screen
+            // would show "up to date with the remote repository").
+            status.error = Some(format!(
+                "No 'origin' remote configured for {repo_path:?}. \
+                 Add one with: git remote add origin <url>"
+            ));
         }
 
         status
@@ -575,5 +583,34 @@ mod tests {
     fn test_get_diff_invalid_format() {
         let result = GitService::get_diff_for_file(&PathBuf::from("/tmp"), "invalid");
         assert!(result.is_none());
+    }
+
+    /// A repo without an 'origin' remote is misconfigured, not
+    /// synchronised: the status check must record an error instead of
+    /// leaving `error` empty (which the screen shows as "up to date").
+    #[test]
+    fn test_fetch_status_reports_missing_origin() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mgr = GitManager::open_or_init(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "a\n").unwrap();
+        mgr.commit_all("initial").unwrap();
+
+        let config = Config {
+            repo_path: tmp.path().to_path_buf(),
+            repo_mode: RepoMode::Local,
+            ..Default::default()
+        };
+
+        let status = GitService::fetch_and_check_status(&config);
+        let error = status
+            .error
+            .as_deref()
+            .expect("a repo without origin must record an error");
+        assert!(
+            error.contains("origin"),
+            "error must name the missing remote: {error}"
+        );
+        assert_eq!(status.ahead, 0);
+        assert_eq!(status.behind, 0);
     }
 }
