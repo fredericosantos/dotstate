@@ -308,12 +308,9 @@ pub fn cmd_remove(path: String, profile: Option<String>, common: bool, yes: bool
 
     match SyncService::remove_file_from_layer(config, &path, &layer, config.backup_enabled)? {
         Some(change) => {
-            if layer == config.active_profile {
-                let mut config = Config::load_or_create(&ctx.config_path)
-                    .context("Failed to load configuration")?;
-                config.custom_files.retain(|f| f != &path);
-                config.save(&ctx.config_path)?;
-            }
+            // The `custom_files` listing entry stays: unsyncing a file is not
+            // the same as removing it from the list (the TUI keeps it too,
+            // and there the Delete key is the separate, guarded action).
             println!(
                 "✅ Removed {path} from {}; {}",
                 layer_label(&layer),

@@ -78,7 +78,7 @@ dotstate move .zshrc --to macos --yes             # move between layers, content
 dotstate move .zshrc --to common --from work --yes
 ```
 
-`add` copies the file (or directory) into the storage repo. `remove` takes the path relative to the home directory and deletes the stored copy. `move` moves the stored copy and its manifest entry from one layer (a profile or `common`) to another in one step; the content never goes back through the home directory. `--profile` targets any profile in the manifest, active or not, and cannot be combined with `--common`. Without `--yes`, all three wait for a `[y/N]` answer on stdin.
+`add` copies the file (or directory) into the storage repo. `remove` takes the path relative to the home directory and deletes the stored copy. It keeps the `custom_files` entry in the config, so an unsynced custom file stays listed in the TUI; taking it out of the list is a separate action there. `move` moves the stored copy and its manifest entry from one layer (a profile or `common`) to another in one step; the content never goes back through the home directory. `--profile` targets any profile in the manifest, active or not, and cannot be combined with `--common`. Without `--yes`, all three wait for a `[y/N]` answer on stdin.
 
 After each of them the home path follows layer priority for the active profile:
 

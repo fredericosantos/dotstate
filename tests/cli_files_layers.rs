@@ -89,6 +89,33 @@ fn remove_from_non_active_profile() -> Result<()> {
 }
 
 #[test]
+fn remove_keeps_the_custom_files_entry_like_the_tui() -> Result<()> {
+    let env = env()?;
+    let file = ".custom-test-rc";
+    env.create_home_file(file, "mine")?;
+
+    // Adding to the active profile records it as a custom file.
+    let (ok, out) = run(&env, &["add", file, "--yes"]);
+    assert!(ok, "{out}");
+    assert!(env.load_config()?.custom_files.contains(&file.to_string()));
+
+    let (ok, out) = run(&env, &["remove", file, "--yes"]);
+    assert!(ok, "{out}");
+    assert_eq!(env.load_manifest()?.layer_files("macbook-pro")?.len(), 0);
+
+    // Unsyncing must not drop the listing entry: the TUI leaves
+    // custom_files alone, and removing a file from the list is a separate
+    // guarded action there.
+    let config = env.load_config()?;
+    assert!(
+        config.custom_files.contains(&file.to_string()),
+        "remove deleted the custom_files entry: {:?}",
+        config.custom_files
+    );
+    Ok(())
+}
+
+#[test]
 fn profile_and_common_conflict() -> Result<()> {
     let env = env()?;
     for cmd in ["add", "remove"] {
