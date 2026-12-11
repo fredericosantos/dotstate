@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use crossterm::style::{Attribute, Color, Stylize};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::process::Command;
@@ -1259,7 +1259,10 @@ impl Doctor {
                 // report that; there is no expected set to compare against.
                 return Ok(());
             };
-            let expected: HashSet<String> = resolved.into_iter().map(|f| f.relative_path).collect();
+            let expected: Vec<(String, String)> = resolved
+                .into_iter()
+                .map(|f| (f.relative_path, f.source_profile))
+                .collect();
 
             let tracked_sources: Vec<&std::path::Path> = symlink_mgr
                 .tracking
@@ -1330,12 +1333,45 @@ impl Doctor {
         let start = Instant::now();
         let symlink_mgr = SymlinkManager::new(self.config.repo_path.clone())?;
 
+        // Winning layer per relative path: a link must point at the copy
+        // resolve_files picks (profile own > ancestors > common), not just
+        // at whatever source the tracking entry happens to record.
+        let winners: HashMap<String, std::path::PathBuf> = ProfileManifest::load(
+            &self.config.repo_path,
+        )
+        .and_then(|m| m.resolve_files(&self.config.active_profile))
+        .map(|resolved| {
+            resolved
+                .into_iter()
+                .map(|f| {
+                    (
+                        f.relative_path.clone(),
+                        self.config
+                            .repo_path
+                            .join(&f.source_profile)
+                            .join(&f.relative_path),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+        let home = crate::utils::get_home_dir();
+
         let mut invalid = Vec::new();
         let mut broken = Vec::new();
         let mut dangling = Vec::new();
 
         for tracked in &symlink_mgr.tracking.symlinks {
-            match classify_symlink(tracked) {
+            let relative = tracked
+                .target
+                .strip_prefix(&home)
+                .ok()
+                .map(|p| p.to_string_lossy().to_string());
+            let expected = relative
+                .as_ref()
+                .and_then(|r| winners.get(r))
+                .unwrap_or(&tracked.source);
+            match classify_symlink(tracked, expected) {
                 SymlinkHealth::Ok => {}
                 SymlinkHealth::Missing => broken.push(tracked.target.display().to_string()),
                 SymlinkHealth::NotASymlink => invalid.push(format!(
@@ -1346,7 +1382,7 @@ impl Doctor {
                     "{} -> {} (expected {})",
                     tracked.target.display(),
                     link_target.display(),
-                    tracked.source.display()
+                    expected.display()
                 )),
                 SymlinkHealth::Dangling => dangling.push(tracked.target.display().to_string()),
             }
@@ -1906,7 +1942,14 @@ enum SymlinkHealth {
     Dangling,
 }
 
-fn classify_symlink(tracked: &crate::utils::symlink_manager::TrackedSymlink) -> SymlinkHealth {
+/// Classify one tracked symlink against the source it is expected to point
+/// at. `expected` is the winning layer's stored path when the manifest knows
+/// the file (profile own > ancestors > common); callers fall back to the
+/// recorded source otherwise.
+fn classify_symlink(
+    tracked: &crate::utils::symlink_manager::TrackedSymlink,
+    expected: &std::path::Path,
+) -> SymlinkHealth {
     let Ok(metadata) = tracked.target.symlink_metadata() else {
         return SymlinkHealth::Missing;
     };
@@ -1914,7 +1957,7 @@ fn classify_symlink(tracked: &crate::utils::symlink_manager::TrackedSymlink) -> 
         return SymlinkHealth::NotASymlink;
     }
     if let Ok(link_target) = fs::read_link(&tracked.target) {
-        if link_target != tracked.source {
+        if link_target != expected {
             return SymlinkHealth::WrongTarget(link_target);
         }
     }
@@ -1928,16 +1971,22 @@ fn classify_symlink(tracked: &crate::utils::symlink_manager::TrackedSymlink) -> 
 /// Expected files with no tracked link, split into those re-activation can
 /// fix and those inside a home folder that links into the repo (with that
 /// link), which it cannot.
+///
+/// Each expected file carries its winning layer (`source_profile`): a file
+/// counts as tracked only when some tracked source ends with that
+/// layer-qualified path. A tracking entry from a losing layer (e.g. a
+/// common copy shadowed by the profile's own copy) does not cover it.
 fn split_untracked(
-    expected: impl IntoIterator<Item = String>,
+    expected: impl IntoIterator<Item = (String, String)>,
     tracked_sources: &[&std::path::Path],
     home: &std::path::Path,
     repo_path: &std::path::Path,
 ) -> (Vec<String>, Vec<(String, std::path::PathBuf)>) {
     let mut untracked = Vec::new();
     let mut in_linked_folder = Vec::new();
-    for exp in expected {
-        if tracked_sources.iter().any(|s| s.ends_with(&exp)) {
+    for (exp, source_profile) in expected {
+        let winning = std::path::Path::new(&source_profile).join(&exp);
+        if tracked_sources.iter().any(|s| s.ends_with(&winning)) {
             continue;
         }
         match crate::utils::linked_into_repo(&home.join(&exp), repo_path) {
@@ -1974,8 +2023,31 @@ mod tests {
         fs::write(&source, "x").unwrap();
         symlink(&source, &target).unwrap();
         assert_eq!(
-            classify_symlink(&tracked(&target, &source)),
+            classify_symlink(&tracked(&target, &source), &source),
             SymlinkHealth::Ok
+        );
+    }
+
+    #[test]
+    fn classify_rejects_a_link_recorded_from_the_losing_layer() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path().join("common").join(".tmux.conf");
+        let work = dir.path().join("work").join(".tmux.conf");
+        let target = dir.path().join(".tmux.conf");
+        fs::create_dir_all(common.parent().unwrap()).unwrap();
+        fs::create_dir_all(work.parent().unwrap()).unwrap();
+        fs::write(&common, "common content").unwrap();
+        fs::write(&work, "work content").unwrap();
+
+        // The link follows the recorded (common) source ...
+        symlink(&common, &target).unwrap();
+        let entry = tracked(&target, &common);
+        assert_eq!(classify_symlink(&entry, &common), SymlinkHealth::Ok);
+
+        // ... but the work layer wins, so the link is a wrong target.
+        assert_eq!(
+            classify_symlink(&entry, &work),
+            SymlinkHealth::WrongTarget(common.clone())
         );
     }
 
@@ -1988,7 +2060,7 @@ mod tests {
         symlink(&source, &target).unwrap();
         fs::remove_file(&source).unwrap();
         assert_eq!(
-            classify_symlink(&tracked(&target, &source)),
+            classify_symlink(&tracked(&target, &source), &source),
             SymlinkHealth::Dangling
         );
     }
@@ -2003,21 +2075,21 @@ mod tests {
 
         let missing = dir.path().join("missing");
         assert_eq!(
-            classify_symlink(&tracked(&missing, &source)),
+            classify_symlink(&tracked(&missing, &source), &source),
             SymlinkHealth::Missing
         );
 
         let wrong = dir.path().join("wrong");
         symlink(&other, &wrong).unwrap();
         assert_eq!(
-            classify_symlink(&tracked(&wrong, &source)),
+            classify_symlink(&tracked(&wrong, &source), &source),
             SymlinkHealth::WrongTarget(other.clone())
         );
 
         let regular = dir.path().join("regular");
         fs::write(&regular, "z").unwrap();
         assert_eq!(
-            classify_symlink(&tracked(&regular, &source)),
+            classify_symlink(&tracked(&regular, &source), &source),
             SymlinkHealth::NotASymlink
         );
     }
@@ -2037,7 +2109,10 @@ mod tests {
         .unwrap();
 
         let (untracked, linked) = split_untracked(
-            [".agents/skill/SKILL.md".to_string(), ".zshrc".to_string()],
+            [
+                (".agents/skill/SKILL.md".to_string(), "common".to_string()),
+                (".zshrc".to_string(), "common".to_string()),
+            ],
             &[],
             &home,
             &repo,
@@ -2051,5 +2126,44 @@ mod tests {
                 home.join(".agents/skill")
             )]
         );
+    }
+
+    #[test]
+    fn a_tracking_entry_from_the_losing_layer_does_not_cover_the_file() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("common")).unwrap();
+        fs::create_dir_all(repo.join("work")).unwrap();
+
+        // The link is recorded from common, but work's own copy wins.
+        let (untracked, linked) = split_untracked(
+            [(".tmux.conf".to_string(), "work".to_string())],
+            &[repo.join("common/.tmux.conf").as_path()],
+            &home,
+            &repo,
+        );
+
+        assert_eq!(untracked, [".tmux.conf"]);
+        assert!(linked.is_empty());
+
+        // A source from the winning layer does cover it.
+        let (untracked, _) = split_untracked(
+            [(".tmux.conf".to_string(), "work".to_string())],
+            &[repo.join("work/.tmux.conf").as_path()],
+            &home,
+            &repo,
+        );
+        assert!(untracked.is_empty());
+
+        // Component-wise matching: "subwork" must not satisfy the "work"
+        // layer even though its name ends with it.
+        let (untracked, _) = split_untracked(
+            [(".tmux.conf".to_string(), "work".to_string())],
+            &[repo.join("subwork/.tmux.conf").as_path()],
+            &home,
+            &repo,
+        );
+        assert_eq!(untracked, [".tmux.conf"]);
     }
 }

@@ -40,6 +40,68 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
     report.results.iter().find(|r| r.check_name == check_name)
 }
 
+/// Finding 9: coverage and validity must compare tracked sources against
+/// the winning layer (`ResolvedFile.source_profile`). A link recorded from
+/// common while the active profile's own copy wins must not pass both
+/// checks.
+#[test]
+fn doctor_rejects_tracking_entry_from_the_non_winning_layer() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_common_file(".tmux.conf", "common content")
+        .with_env_override()
+        .build()?;
+
+    // The link and tracking point at the common copy (built above). Now
+    // give work its own copy: it wins over common.
+    let work_copy = env.profile_file_path("work", ".tmux.conf");
+    std::fs::create_dir_all(work_copy.parent().unwrap())?;
+    std::fs::write(&work_copy, "work content")?;
+    let mut manifest = env.load_manifest()?;
+    manifest
+        .profiles
+        .iter_mut()
+        .find(|p| p.name == "work")
+        .unwrap()
+        .synced_files
+        .push(".tmux.conf".to_string());
+    manifest.save(&env.repo_path)?;
+
+    let config = doctor_config(&env, "work", false);
+    // Verbose so the invalid result carries its per-link details.
+    let options = DoctorOptions {
+        fix_mode: false,
+        verbose: true,
+        json_output: true,
+    };
+    let mut doctor = Doctor::new(config, options);
+    let report = doctor.run_diagnostics()?;
+    let coverage = result_for(&report, "coverage").expect("coverage check missing");
+    assert_eq!(
+        coverage.status,
+        ValidationStatus::Error,
+        "a tracking entry from the non-winning layer must not count as coverage"
+    );
+    assert!(coverage.message.contains("not tracked"));
+
+    // Validity: the link points at the common copy while the work copy wins.
+    let validity = result_for(&report, "invalid").expect("invalid check missing");
+    assert_eq!(validity.status, ValidationStatus::Error);
+    let detail = validity
+        .details
+        .as_ref()
+        .and_then(|d| d.first())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        detail.contains("work"),
+        "the message must name the winning layer's path, got: {detail}"
+    );
+
+    Ok(())
+}
+
 /// Finding 6: the Profiles existence check must cover the whole
 /// inheritance chain, not just the active profile's own list. A file
 /// stored in an ancestor profile and missing on disk must be reported.
