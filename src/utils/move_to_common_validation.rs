@@ -217,9 +217,9 @@ pub(crate) fn files_have_same_content(path1: &Path, path2: &Path) -> Result<bool
         return Ok(content1 == content2);
     }
 
-    // For directories, we'd need to recursively compare
-    // For now, we'll do a simple check: same number of entries and same structure
-    // This is a simplified check - in practice, we might want more thorough comparison
+    // For directories, compare contents recursively: identical entry names
+    // are not enough. A "same content" verdict drives automatic deletion of
+    // the other profile's stored copy, so it must hold down to the bytes.
     let entries1: HashSet<String> = fs::read_dir(path1)
         .context("Failed to read source directory")?
         .filter_map(std::result::Result::ok)
@@ -236,9 +236,63 @@ pub(crate) fn files_have_same_content(path1: &Path, path2: &Path) -> Result<bool
         return Ok(false);
     }
 
-    // For directories, if structure matches, we'll consider them the same
-    // (full recursive comparison would be expensive and rarely needed)
+    for name in &entries1 {
+        if !dir_entries_same(&path1.join(name), &path2.join(name))? {
+            return Ok(false);
+        }
+    }
+
     Ok(true)
+}
+
+/// Compare two directory entries recursively.
+///
+/// Symlinks are compared by their link target (never followed, so a cycle
+/// inside the tree cannot recurse); directories entry by entry; regular
+/// files by size and bytes.
+fn dir_entries_same(path1: &Path, path2: &Path) -> Result<bool> {
+    let meta1 = fs::symlink_metadata(path1).context("Failed to read entry metadata")?;
+    let meta2 = fs::symlink_metadata(path2).context("Failed to read entry metadata")?;
+
+    if meta1.file_type().is_symlink() || meta2.file_type().is_symlink() {
+        if meta1.file_type() != meta2.file_type() {
+            return Ok(false);
+        }
+        let target1 = fs::read_link(path1)?;
+        let target2 = fs::read_link(path2)?;
+        return Ok(target1 == target2);
+    }
+
+    if meta1.is_dir() != meta2.is_dir() {
+        return Ok(false);
+    }
+
+    if meta1.is_dir() {
+        let names1: HashSet<String> = fs::read_dir(path1)?
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        let names2: HashSet<String> = fs::read_dir(path2)?
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        if names1 != names2 {
+            return Ok(false);
+        }
+        for name in &names1 {
+            if !dir_entries_same(&path1.join(name), &path2.join(name))? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
+    if meta1.len() != meta2.len() {
+        return Ok(false);
+    }
+    let content1 = fs::read(path1)?;
+    let content2 = fs::read(path2)?;
+    Ok(content1 == content2)
 }
 
 /// Check for path hierarchy conflicts
@@ -343,6 +397,71 @@ mod tests {
         fs::write(&file2, b"content two").unwrap();
 
         assert!(!files_have_same_content(&file1, &file2).unwrap());
+    }
+
+    #[test]
+    fn test_files_have_same_content_directories_same_names_different_content() {
+        // A "same content" verdict drives automatic deletion of the other
+        // profile's stored copy, so directories with identical entry names
+        // but different file contents must NOT compare as the same.
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("dir1");
+        let dir2 = temp_dir.path().join("dir2");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+
+        fs::write(dir1.join("config.toml"), b"original").unwrap();
+        fs::write(dir2.join("config.toml"), b"different content").unwrap();
+
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
+    }
+
+    #[test]
+    fn test_files_have_same_content_directories_nested_difference() {
+        // Same names at the top level, different content one level down.
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("dir1");
+        let dir2 = temp_dir.path().join("dir2");
+        fs::create_dir_all(dir1.join("nested")).unwrap();
+        fs::create_dir_all(dir2.join("nested")).unwrap();
+
+        fs::write(dir1.join("nested").join("file.txt"), b"a").unwrap();
+        fs::write(dir2.join("nested").join("file.txt"), b"b").unwrap();
+
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
+    }
+
+    #[test]
+    fn test_files_have_same_content_directories_identical() {
+        // Identical nested structure and content still compares as the same.
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("dir1");
+        let dir2 = temp_dir.path().join("dir2");
+        fs::create_dir_all(dir1.join("nested")).unwrap();
+        fs::create_dir_all(dir2.join("nested")).unwrap();
+
+        fs::write(dir1.join("file.txt"), b"same").unwrap();
+        fs::write(dir2.join("file.txt"), b"same").unwrap();
+        fs::write(dir1.join("nested").join("file.txt"), b"also same").unwrap();
+        fs::write(dir2.join("nested").join("file.txt"), b"also same").unwrap();
+
+        assert!(files_have_same_content(&dir1, &dir2).unwrap());
+    }
+
+    #[test]
+    fn test_files_have_same_content_directories_extra_entry() {
+        // One directory holds an extra entry: not the same.
+        let temp_dir = TempDir::new().unwrap();
+        let dir1 = temp_dir.path().join("dir1");
+        let dir2 = temp_dir.path().join("dir2");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+
+        fs::write(dir1.join("file.txt"), b"x").unwrap();
+        fs::write(dir2.join("file.txt"), b"x").unwrap();
+        fs::write(dir2.join("extra.txt"), b"y").unwrap();
+
+        assert!(!files_have_same_content(&dir1, &dir2).unwrap());
     }
 
     #[test]
@@ -505,5 +624,41 @@ mod tests {
             MoveToCommonConflict::DifferentContentInProfile { .. }
         ));
         assert!(!result.all_auto_resolvable);
+    }
+
+    #[test]
+    fn test_validate_move_to_common_directory_same_names_different_content() {
+        // Directories with identical entry names but different file contents
+        // must block the move: an auto-resolved "same content" verdict would
+        // delete profile_b's stored copy without warning.
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path();
+
+        let profile_a = repo_path.join("profile_a");
+        let profile_b = repo_path.join("profile_b");
+        fs::create_dir_all(profile_a.join(".config")).unwrap();
+        fs::create_dir_all(profile_b.join(".config")).unwrap();
+
+        fs::write(profile_a.join(".config").join("settings.json"), b"a").unwrap();
+        fs::write(profile_b.join(".config").join("settings.json"), b"different").unwrap();
+
+        let mut manifest = crate::utils::ProfileManifest::default();
+        manifest.add_profile("profile_a".to_string(), None);
+        manifest.add_profile("profile_b".to_string(), None);
+        manifest
+            .update_synced_files("profile_a", vec![".config".to_string()])
+            .unwrap();
+        manifest
+            .update_synced_files("profile_b", vec![".config".to_string()])
+            .unwrap();
+        manifest.save(repo_path).unwrap();
+
+        let result = validate_move_to_common(repo_path, "profile_a", ".config").unwrap();
+
+        assert!(!result.can_proceed);
+        assert!(result.profiles_to_cleanup.is_empty());
+        assert!(result.conflicts.iter().any(|c| {
+            matches!(c, MoveToCommonConflict::DifferentContentInProfile { .. })
+        }));
     }
 }
