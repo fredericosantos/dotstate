@@ -159,6 +159,59 @@ fn list_and_check_include_packages_inherited_from_a_parent_profile() -> Result<(
 }
 
 #[test]
+fn check_caches_inherited_under_profile_and_common_under_common() -> Result<()> {
+    // The cache file decides what the TUI shows later. A resolved package that
+    // comes from common must be cached under "common" (where the TUI reads
+    // common statuses); an inherited package belongs to the listing profile.
+    // Before the fix both landed under the profile, so the TUI never saw the
+    // common status and a common package looked unknown.
+    let cli = Cli::new()?;
+    assert!(cli
+        .add(&["--profile", "default"], "parenttool", "true")
+        .status_ok);
+    assert!(cli.add(&["--common"], "commontool", "true").status_ok);
+
+    // child inherits everything from default.
+    let mut manifest = cli.env.load_manifest()?;
+    manifest.add_profile_with_inherits(
+        "child".to_string(),
+        None,
+        Some("default".to_string()),
+    );
+    manifest.save(&cli.env.repo_path)?;
+
+    // Make child the active profile so `check` runs against it.
+    let mut config = cli.env.load_config()?;
+    config.active_profile = "child".to_string();
+    cli.env.save_config(&config)?;
+
+    let r = cli.run(&["packages", "check", "-p", "child"]);
+    assert!(r.status_ok, "{}", r.all());
+
+    let cache: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        cli.env.config_dir.join("package_status.json"),
+    )?)?;
+    let entries = cache
+        .get("entries")
+        .and_then(|e| e.as_object())
+        .expect("cache entries object");
+    let keys: Vec<_> = entries.keys().collect();
+    assert!(
+        entries.contains_key("child::parenttool"),
+        "inherited package must cache under the profile: {keys:?}"
+    );
+    assert!(
+        entries.contains_key("common::commontool"),
+        "common package must cache under common: {keys:?}"
+    );
+    assert!(
+        !entries.contains_key("child::commontool"),
+        "common package must not cache under the profile: {keys:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn add_common_then_list_common_shows_it() -> Result<()> {
     let cli = Cli::new()?;
     let r = cli.add(&["--common"], "mytool", "true");
