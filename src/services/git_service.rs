@@ -359,7 +359,9 @@ impl GitService {
                 if made_commit {
                     if let Err(reset_err) = git_mgr.reset_soft_head() {
                         // reset_soft_head failed - repo might be in a bad state (mid-rebase)
-                        // Try cleanup as fallback (this will lose changes but at least recover)
+                        // Try cleanup as fallback. The cleanup is soft: it never
+                        // rewrites the working tree, but the sync commit may
+                        // remain on the branch and needs manual inspection.
                         warn!("Failed to reset commit: {}, trying cleanup", reset_err);
                         if let Err(cleanup_err) = git_mgr.cleanup_failed_operation(&branch) {
                             warn!("Failed to cleanup after pull failure: {}", cleanup_err);
@@ -373,12 +375,17 @@ impl GitService {
                                 pulled_count: None,
                             };
                         }
-                        // Cleanup succeeded but changes were lost
+                        // Cleanup succeeded. The working tree was not modified;
+                        // the sync commit may still be on the branch.
                         return SyncResult {
                             success: false,
                             message: format!(
-                                "{}\n\nYour changes could not be preserved.\n\
-                                The repository has been reset to a clean state.",
+                                "{}\n\nThe repository was cleaned up without \
+                                modifying your working tree. Run 'git status' \
+                                and 'git log' to inspect it: the commit from \
+                                this sync may still be on the branch, and can \
+                                be undone with 'git reset --soft HEAD~1' if it \
+                                should not be pushed.",
                                 Self::format_error_chain("Failed to pull from remote", &e)
                             ),
                             pulled_count: None,

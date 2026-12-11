@@ -520,6 +520,9 @@ impl GitManager {
     /// Cleanup after a failed operation: abort any in-progress rebase and checkout the branch
     ///
     /// This ensures the repository is in a clean state after a failed pull/rebase.
+    /// The working tree is never rewritten: it holds the targets of the
+    /// user's live config symlinks (the project forbids `git reset --hard`
+    /// and `git checkout` in the storage repo).
     pub fn cleanup_failed_operation(&self, branch: &str) -> Result<()> {
         // Check if there's a rebase in progress and abort it
         let rebase_merge_dir = self.repo.path().join("rebase-merge");
@@ -558,9 +561,12 @@ impl GitManager {
                 .peel_to_commit()
                 .context("Failed to get branch commit")?;
 
-            // Reset working directory to match the branch
+            // Soft reset only: move the head to the branch commit without
+            // touching the index or the working tree. A hard reset would
+            // rewrite the working tree that holds the targets of the
+            // user's live config symlinks.
             self.repo
-                .reset(commit.as_object(), git2::ResetType::Hard, None)
+                .reset(commit.as_object(), git2::ResetType::Soft, None)
                 .context("Failed to reset to branch")?;
 
             info!("Checked out branch: {}", branch);
@@ -2526,5 +2532,37 @@ mod tests {
             "origin must not contain the token: {origin}"
         );
         assert_eq!(origin, remote.to_str().unwrap());
+    }
+
+    /// Cleanup after a failed operation must never rewrite the working
+    /// tree: it holds the targets of the user's live config symlinks. An
+    /// uncommitted modification survives the cleanup.
+    #[test]
+    fn test_cleanup_failed_operation_preserves_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let repo_path = tmp.path();
+        let mgr = GitManager::open_or_init(repo_path).unwrap();
+        std::fs::write(repo_path.join("tracked.txt"), "committed\n").unwrap();
+        mgr.commit_all("initial").unwrap();
+        let branch = mgr.get_current_branch().expect("branch after commit");
+
+        // Uncommitted modification in the working tree.
+        std::fs::write(repo_path.join("tracked.txt"), "modified worktree\n").unwrap();
+
+        mgr.cleanup_failed_operation(&branch).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("tracked.txt")).unwrap(),
+            "modified worktree\n",
+            "cleanup must not rewrite the working tree"
+        );
+        // The commit is still there and HEAD is on the branch.
+        assert_eq!(mgr.get_current_branch().as_deref(), Some(branch.as_str()));
+        // The modification survived as an uncommitted change: preserved and
+        // ready to retry.
+        assert!(
+            mgr.has_uncommitted_changes().unwrap(),
+            "the preserved modification must still be uncommitted"
+        );
     }
 }
