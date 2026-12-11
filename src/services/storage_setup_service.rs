@@ -522,7 +522,7 @@ impl StorageSetupService {
 
     /// Handle the `DiscoveringProfiles` step
     async fn handle_discovering_profiles(
-        mut setup_data: GitHubSetupData,
+        setup_data: GitHubSetupData,
         repo_path: &Path,
     ) -> Result<StepResult> {
         let repo_path_clone = repo_path.to_path_buf();
@@ -533,10 +533,12 @@ impl StorageSetupService {
                 .await?;
 
         match discovery_result {
-            Ok((profiles, is_new_created)) => {
-                if is_new_created {
-                    setup_data.is_new_repo = true;
-                }
+            Ok((profiles, _is_new_created)) => {
+                // NOTE: `is_new_created` (the manifest had no profiles and a
+                // default was created) must NOT flip `is_new_repo`: the flag
+                // comes from the clone/create step. A reused repo with an
+                // empty manifest is still an existing repo, and app.rs picks
+                // the post-setup screen on `is_new_repo`.
 
                 let username = setup_data
                     .username
@@ -833,6 +835,37 @@ mod tests {
             !repo_path.exists(),
             "cleanup_repo=true must remove the directory"
         );
+    }
+
+    /// Profile discovery must not flip `is_new_repo`: the flag comes from
+    /// the clone/create step. A reused repo with an empty manifest gets the
+    /// default profile created, but it is still not a new repository —
+    /// otherwise app.rs sends it down the brand-new-repo flow.
+    #[test]
+    fn test_discovering_profiles_keeps_is_new_repo_false() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // A manifest with no profiles.
+        ProfileManifest::default().save(tmp.path()).unwrap();
+
+        let mut data = setup_data(false);
+        data.is_new_repo = false; // e.g. a repo the clone step reused
+        data.username = Some("user".to_string());
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime
+            .block_on(StorageSetupService::handle_discovering_profiles(
+                data,
+                tmp.path(),
+            ))
+            .expect("discovery should succeed");
+
+        match result {
+            StepResult::Continue { setup_data, .. } => assert!(
+                !setup_data.is_new_repo,
+                "profile discovery must not flip is_new_repo for a reused repo"
+            ),
+            other => panic!("expected Continue, got {other:?}"),
+        }
     }
 
     /// The channel-error path in app.rs has no step result, so it decides
