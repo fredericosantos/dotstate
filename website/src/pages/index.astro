@@ -25,6 +25,7 @@ const cliGroups = [
             ['dotstate', 'Open the interactive TUI'],
             ['dotstate list', 'List every synced file in the active profile'],
             ['dotstate add ~/.myconfig', 'Adopt a file into the active profile'],
+            ['dotstate move .zshrc --to common', 'Move a file between profiles and the common list'],
             ['dotstate activate', 'Re-create symlinks (useful after cloning on a new machine)'],
             ['dotstate deactivate', 'Restore original files and remove symlinks'],
         ],
@@ -142,7 +143,8 @@ const cliGroups = [
             </div>
             <div>
                 <p>
-                    Everything the interactive TUI can do, dotstate can do as a script. Good for CI, bootstrapping a new
+                    Most of what the interactive TUI does — files, sync, packages, switching profiles — dotstate can do
+                    as a script. Good for CI, bootstrapping a new
                     machine, or staying on the home row.
                 </p>
                 <a class="linen-deep" href="/profiles">Learn about profiles &amp; inheritance →</a>
