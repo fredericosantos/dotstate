@@ -14,12 +14,8 @@ pub fn cmd_list(verbose: bool) -> Result<()> {
 
     let config = Config::load_or_create(&config_path).context("Failed to load configuration")?;
 
-    if !config.profile_activated {
-        eprintln!("⚠️  Profile is not activated. Please activate your profile first:");
-        eprintln!("   dotstate activate");
-        eprintln!("\n   This ensures your symlinks are active before listing files.");
-        std::process::exit(1);
-    }
+    // No activation precondition: listing only reads the manifest, so it also
+    // works after `deactivate` (skill.md lists it as an inspection command).
 
     // Get manifest
     let manifest = crate::utils::ProfileManifest::load_or_backfill(&config.repo_path)
