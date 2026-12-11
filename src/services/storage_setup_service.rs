@@ -255,8 +255,11 @@ impl StorageSetupService {
                 })
             }
             Err(e) => Ok(StepResult::Failed {
+                // clone_or_open is atomic: a failed clone leaves the previous
+                // contents untouched and removes its own staging directory,
+                // so there is nothing for cleanup to delete.
                 error_message: format!("Failed to clone repository: {e}"),
-                cleanup_repo: true,
+                cleanup_repo: false,
             }),
         }
     }

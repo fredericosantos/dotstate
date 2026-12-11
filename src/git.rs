@@ -1691,8 +1691,14 @@ impl GitManager {
     ///
     /// This is the preferred method for setting up a repository. It:
     /// 1. Checks if a valid repository already exists at the path
-    /// 2. Validates the remote URL matches (if `expected_remote_url` is provided)
-    /// 3. Either reuses the existing repo or clones fresh
+    /// 2. Validates the remote URL matches (if the existing repo has an `origin`)
+    /// 3. Reuses the existing repo when it matches, or replaces it with a fresh
+    ///    clone only after that clone has been verified (see step 4)
+    /// 4. When replacing, clones into a staging directory first and swaps it in
+    ///    only after the clone succeeds, so a failed clone never destroys the
+    ///    existing contents. A repo holding work that exists on no remote
+    ///    (uncommitted changes, local-only or unpushed commits) is never
+    ///    replaced: the call fails instead.
     ///
     /// Returns `Ok((GitManager, was_existing))` where `was_existing` indicates if an
     /// existing repository was reused.
@@ -1728,45 +1734,146 @@ impl GitManager {
             match Self::open_or_init(path) {
                 Ok(git_manager) => {
                     // Validate remote URL matches (comparing without credentials)
-                    if let Err(e) = git_manager.validate_remote_url("origin", url) {
-                        info!(
-                            "Existing repo remote mismatch: {}. Will remove and clone fresh.",
-                            e
-                        );
-                        // Remove and clone fresh
-                        std::fs::remove_dir_all(path)
-                            .with_context(|| format!("Failed to remove directory {path:?}"))?;
-                        let manager =
-                            Self::clone_with_options(url, path, token, embed_credentials)?;
-                        return Ok((manager, false));
+                    if git_manager.validate_remote_url("origin", url).is_ok() {
+                        info!("Using existing repository at {:?}", path);
+                        return Ok((git_manager, true));
                     }
 
-                    info!("Using existing repository at {:?}", path);
-                    return Ok((git_manager, true));
+                    // Remote mismatch: the repo would be replaced by a fresh clone.
+                    // Refuse when it holds work that exists on no remote.
+                    info!(
+                        "Existing repo remote mismatch at {:?}. Checking for local work before replacing.",
+                        path
+                    );
+                    Self::ensure_replaceable(&git_manager, path)?;
                 }
                 Err(e) => {
                     info!(
-                        "Failed to open existing repo at {:?}: {}. Will remove and clone fresh.",
+                        "Failed to open existing repo at {:?}: {}. Will replace with a fresh clone.",
                         path, e
                     );
-                    // Not a valid repo, remove it
-                    std::fs::remove_dir_all(path)
-                        .with_context(|| format!("Failed to remove directory {path:?}"))?;
                 }
             }
         } else if path.exists() {
-            // Directory exists but not a git repo, remove it
+            // Directory exists but is not a git repo; it will be replaced by the clone.
             info!(
-                "Directory exists at {:?} but is not a git repo. Removing.",
+                "Directory exists at {:?} but is not a git repo. Will replace with a fresh clone.",
                 path
             );
-            std::fs::remove_dir_all(path)
-                .with_context(|| format!("Failed to remove directory {path:?}"))?;
         }
 
-        // Clone fresh
-        let manager = Self::clone_with_options(url, path, token, embed_credentials)?;
-        Ok((manager, false))
+        if path.exists() {
+            // Something already sits at `path`. Clone into a staging directory
+            // and swap it in only after the clone succeeded, so a failed clone
+            // destroys nothing.
+            Self::clone_fresh_and_swap(url, path, token, embed_credentials)
+        } else {
+            // Clone fresh
+            let manager = Self::clone_with_options(url, path, token, embed_credentials)?;
+            Ok((manager, false))
+        }
+    }
+
+    /// Refuse to replace a repository that holds work present on no remote.
+    ///
+    /// Replacing the repo destroys its working tree and history; that is only
+    /// safe when every commit already exists on a remote and nothing is
+    /// uncommitted.
+    fn ensure_replaceable(git_manager: &GitManager, path: &Path) -> Result<()> {
+        if git_manager.has_uncommitted_changes()? {
+            anyhow::bail!(
+                "Repository at {path:?} points at a different remote and has uncommitted \
+                 changes. Commit or remove them, or move the repository aside, before \
+                 running setup again."
+            );
+        }
+
+        // Commits that exist on no remote would be lost by replacing the repo.
+        let has_commits = git_manager.repo().revparse_single("HEAD").is_ok();
+        if !has_commits {
+            return Ok(());
+        }
+
+        if !git_manager.has_remote("origin") {
+            anyhow::bail!(
+                "Repository at {path:?} has commits but no 'origin' remote, so they exist \
+                 nowhere else. Add a remote and push, or move the repository aside, before \
+                 running setup again."
+            );
+        }
+
+        let branch = git_manager
+            .get_current_branch()
+            .unwrap_or_else(|| "main".to_string());
+        if git_manager.has_unpushed_commits("origin", &branch)? {
+            anyhow::bail!(
+                "Repository at {path:?} has unpushed commits on '{branch}'. Push them, or \
+                 move the repository aside, before running setup again."
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Clone into a staging directory beside `path`, then swap it in for the
+    /// existing contents only after the clone succeeded.
+    ///
+    /// The old contents are moved aside only once a verified clone exists, and
+    /// restored if the swap fails. A failed clone leaves `path` untouched.
+    fn clone_fresh_and_swap(
+        url: &str,
+        path: &Path,
+        token: Option<&str>,
+        embed_credentials: bool,
+    ) -> Result<(Self, bool)> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create parent directory {parent:?}"))?;
+
+        // Unique staging directory (pid + nanoseconds); created empty so the
+        // clone can write into it.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging = parent.join(format!(".dotstate-clone-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&staging)
+            .with_context(|| format!("Failed to create staging directory {staging:?}"))?;
+
+        // Clone into staging. On failure the staging directory is removed and
+        // the original path is untouched.
+        if let Err(e) = Self::clone_with_options(url, &staging, token, embed_credentials) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+
+        // A verified clone exists - replace the old contents.
+        let backup = parent.join(format!(".dotstate-replaced-{}-{nanos}", std::process::id()));
+        if let Err(e) = std::fs::rename(path, &backup) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(anyhow::Error::new(e)
+                .context("Failed to move the existing directory aside for replacement"));
+        }
+        if let Err(e) = std::fs::rename(&staging, path) {
+            // Put the old contents back before giving up.
+            let _ = std::fs::rename(&backup, path);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(
+                anyhow::Error::new(e).context("Failed to move the cloned repository into place")
+            );
+        }
+        if let Err(e) = std::fs::remove_dir_all(&backup) {
+            warn!("Failed to remove the replaced directory {backup:?}: {e}");
+        }
+
+        // Reopen at the final path: the clone's handle points at the staging
+        // directory, which no longer exists under that name.
+        let repo = Repository::open(path)
+            .with_context(|| format!("Failed to open cloned repository at {path:?}"))?;
+        Ok((Self { repo }, false))
     }
 
     /// Validate that the repository's remote URL matches the expected URL.
@@ -1782,20 +1889,38 @@ impl GitManager {
             .url()
             .map_err(|_| anyhow::anyhow!("Remote '{remote_name}' has no URL"))?;
 
-        // Normalize URLs for comparison (remove token, trailing .git)
+        // Normalize URLs for comparison (remove scheme, credentials, port and
+        // trailing .git) so that https, ssh:// and scp-like forms of the same
+        // repository compare equal.
         let normalize = |url: &str| -> String {
             let mut normalized = url.to_lowercase();
 
-            // Remove token from URL (https://token@github.com -> https://github.com)
-            if let Some(at_pos) = normalized.find('@') {
-                if normalized.starts_with("https://") {
-                    normalized = format!("https://{}", &normalized[at_pos + 1..]);
-                }
+            // Split off the scheme. Without a scheme, a colon before the first
+            // slash is the scp-like host/path separator (git@host:path), not a
+            // port.
+            if let Some(pos) = normalized.find("://") {
+                normalized = normalized[pos + 3..].to_string();
+            } else if let Some(colon) = normalized.find(':') {
+                normalized = format!("{}/{}", &normalized[..colon], &normalized[colon + 1..]);
+            }
+
+            // Strip credentials/user (and any port) from the authority.
+            if let Some(slash) = normalized.find('/') {
+                let (authority, path) = normalized.split_at(slash);
+                let authority = match authority.rfind('@') {
+                    Some(at) => &authority[at + 1..],
+                    None => authority,
+                };
+                let authority = match authority.find(':') {
+                    Some(colon) => &authority[..colon],
+                    None => authority,
+                };
+                normalized = format!("{authority}{path}");
             }
 
             // Remove trailing .git
-            if normalized.ends_with(".git") {
-                normalized = normalized[..normalized.len() - 4].to_string();
+            if let Some(stripped) = normalized.strip_suffix(".git") {
+                normalized = stripped.to_string();
             }
 
             // Remove trailing slash
