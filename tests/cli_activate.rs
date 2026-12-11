@@ -76,3 +76,23 @@ fn activate_on_healthy_machine_keeps_links() -> Result<()> {
     env.assert_symlink_points_to(file, &env.profile_file_path("default", file));
     Ok(())
 }
+
+/// Every link already exists and points correctly, so nothing is created.
+/// The totals must say so instead of counting the Skipped operations as
+/// created symlinks.
+#[test]
+fn activate_does_not_count_existing_links_as_created() -> Result<()> {
+    let env = env()?;
+
+    let (ok, out) = run(&env, &["activate"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("0 symlinks created"),
+        "no link was created, so none may be counted: {out}"
+    );
+    assert!(
+        out.contains("1 symlinks were already in place"),
+        "the existing link must be reported as skipped: {out}"
+    );
+    Ok(())
+}

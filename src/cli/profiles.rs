@@ -131,6 +131,12 @@ pub fn cmd_switch(name: String) -> Result<()> {
             "   Removed {} symlinks, created {} symlinks",
             result.removed_count, result.created_count
         );
+        if result.skipped_count > 0 {
+            println!(
+                "   {} symlinks were already in the right state",
+                result.skipped_count
+            );
+        }
         return Ok(());
     }
 
@@ -150,20 +156,21 @@ pub fn cmd_switch(name: String) -> Result<()> {
         SymlinkManager::new_with_backup(config.repo_path.clone(), config.backup_enabled)?;
     let operations = symlink_mgr.activate_resolved(&name, &resolved_files)?;
 
-    let success_count = operations
+    // Count only real changes: Success = a link was created; Skipped = the
+    // link was already correct, so nothing was created; anything else failed.
+    let created_count = operations
         .iter()
-        .filter(|op| {
-            matches!(
-                op.status,
-                OperationStatus::Success | OperationStatus::Skipped(_)
-            )
-        })
+        .filter(|op| matches!(op.status, OperationStatus::Success))
         .count();
-    let failed_count = operations.len() - success_count;
+    let skipped_count = operations
+        .iter()
+        .filter(|op| matches!(op.status, OperationStatus::Skipped(_)))
+        .count();
+    let failed_count = operations.len() - created_count - skipped_count;
 
     if failed_count > 0 {
         eprintln!(
-            "{} Activated {success_count} files, {failed_count} failed",
+            "{} Activated {created_count} files, {failed_count} failed",
             icons.warning()
         );
         for op in &operations {
@@ -181,7 +188,10 @@ pub fn cmd_switch(name: String) -> Result<()> {
         .context("Failed to save configuration")?;
 
     println!("{} Switched to profile '{name}'", icons.success());
-    println!("   Activated {success_count} symlinks");
+    println!("   Activated {created_count} symlinks");
+    if skipped_count > 0 {
+        println!("   {skipped_count} symlinks were already in place");
+    }
 
     Ok(())
 }
@@ -252,21 +262,21 @@ pub fn cmd_activate() -> Result<()> {
     let operations = symlink_mgr.activate_resolved(&active_profile_name, &resolved_files)?;
 
     // Report results
-    // Count Success and Skipped as successful (Skipped = symlink already correct)
-    let success_count = operations
+    // Count only real changes: Success = a symlink was created; Skipped = the
+    // symlink was already correct, so nothing was created; anything else failed.
+    let created_count = operations
         .iter()
-        .filter(|op| {
-            matches!(
-                op.status,
-                OperationStatus::Success | OperationStatus::Skipped(_)
-            )
-        })
+        .filter(|op| matches!(op.status, OperationStatus::Success))
         .count();
-    let failed_count = operations.len() - success_count;
+    let skipped_count = operations
+        .iter()
+        .filter(|op| matches!(op.status, OperationStatus::Skipped(_)))
+        .count();
+    let failed_count = operations.len() - created_count - skipped_count;
 
     if failed_count > 0 {
         eprintln!(
-            "{} Activated {success_count} files, {failed_count} failed",
+            "{} Activated {created_count} files, {failed_count} failed",
             icons.warning()
         );
         for op in &operations {
@@ -286,7 +296,10 @@ pub fn cmd_activate() -> Result<()> {
             "{} Successfully activated profile '{active_profile_name}'",
             icons.success()
         );
-        println!("   {success_count} symlinks created");
+        println!("   {created_count} symlinks created");
+        if skipped_count > 0 {
+            println!("   {skipped_count} symlinks were already in place");
+        }
     }
 
     Ok(())
@@ -327,6 +340,10 @@ pub fn cmd_deactivate() -> Result<()> {
         .iter()
         .filter(|op| matches!(op.status, OperationStatus::Success))
         .count();
+    let skipped_count = operations
+        .iter()
+        .filter(|op| matches!(op.status, OperationStatus::Skipped(_)))
+        .count();
     let failed_ops: Vec<_> = operations
         .iter()
         .filter(|op| matches!(op.status, OperationStatus::Failed(_)))
@@ -361,6 +378,11 @@ pub fn cmd_deactivate() -> Result<()> {
     } else {
         println!("{} Successfully deactivated dotstate", icons.success());
         println!("   {restored_count} files restored");
+        if skipped_count > 0 {
+            println!(
+                "   {skipped_count} symlinks were already gone or not managed by dotstate"
+            );
+        }
         println!(
             "{} Dotstate is now deactivated. Use 'dotstate activate' to reactivate.",
             icons.lightbulb()

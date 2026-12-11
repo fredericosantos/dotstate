@@ -91,3 +91,27 @@ fn deactivate_restores_files_and_reports_success() -> Result<()> {
     assert_eq!(env.home_file_content(file).as_deref(), Some("hi"));
     Ok(())
 }
+
+/// A tracked symlink whose home link is already gone is Skipped, not restored.
+/// The totals must not count it as a restored file.
+#[test]
+fn deactivate_reports_skipped_links_separately() -> Result<()> {
+    let env = env()?;
+    let file = ".tst1/a.txt";
+
+    // Remove the home link but keep the tracking entry: deactivation will
+    // skip it instead of restoring anything.
+    std::fs::remove_file(env.home_path(file))?;
+
+    let (ok, out) = run(&env, &["deactivate"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("0 files restored"),
+        "nothing was restored: {out}"
+    );
+    assert!(
+        out.contains("already gone or not managed"),
+        "the skipped link must be reported separately: {out}"
+    );
+    Ok(())
+}
