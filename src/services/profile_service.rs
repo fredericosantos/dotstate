@@ -364,29 +364,26 @@ impl ProfileService {
             .resolve_files(old_profile_name)
             .and_then(|old_files| symlink_mgr.activate_resolved(old_profile_name, &old_files));
 
-        match rollback_result {
-            Err(rollback_err) => {
-                error!(
-                    "Rollback also failed for profile '{}': {}",
-                    old_profile_name, rollback_err
-                );
-                anyhow::anyhow!(
-                    "Failed to activate new profile '{target_profile_name}': {cause}. \
-                     Rollback to '{old_profile_name}' also failed: {rollback_err}. \
-                     Run 'dotstate activate' to restore symlinks."
-                )
-            }
-            Ok(_) => {
-                warn!(
-                    "Rollback succeeded — old profile '{}' restored",
-                    old_profile_name
-                );
-                anyhow::anyhow!(
-                    "Failed to activate profile '{target_profile_name}': {cause}. \
-                     Rolled back to '{old_profile_name}'."
-                )
-            }
+        if let Err(rollback_err) = rollback_result {
+            error!(
+                "Rollback also failed for profile '{}': {}",
+                old_profile_name, rollback_err
+            );
+            return anyhow::anyhow!(
+                "Failed to activate new profile '{target_profile_name}': {cause}. \
+                 Rollback to '{old_profile_name}' also failed: {rollback_err}. \
+                 Run 'dotstate activate' to restore symlinks."
+            );
         }
+
+        warn!(
+            "Rollback succeeded — old profile '{}' restored",
+            old_profile_name
+        );
+        anyhow::anyhow!(
+            "Failed to activate profile '{target_profile_name}': {cause}. \
+             Rolled back to '{old_profile_name}'."
+        )
     }
 
     /// Rename a profile.
