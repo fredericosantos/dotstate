@@ -1,0 +1,87 @@
+//! Tests for `dotstate doctor` and its `--fix` actions (area 6).
+//!
+//! These drive the real `Doctor::run_diagnostics` pipeline against the
+//! isolated `TestEnv`, with environment overrides for home, config and
+//! backup directories.
+//!
+//! Run serially (env overrides): `cargo test --test doctor_fixes -- --test-threads=1`
+
+mod common;
+
+use anyhow::Result;
+use common::TestEnv;
+use dotstate::config::{Config, RepoMode};
+use dotstate::utils::doctor::{Doctor, DoctorOptions, DoctorReport, ValidationResult};
+
+fn doctor_config(env: &TestEnv, active_profile: &str, backup_enabled: bool) -> Config {
+    Config {
+        repo_path: env.repo_path.clone(),
+        repo_mode: RepoMode::Local,
+        active_profile: active_profile.to_string(),
+        profile_activated: true,
+        backup_enabled,
+        ..Config::default()
+    }
+}
+
+fn run_doctor(config: Config, fix: bool) -> Result<DoctorReport> {
+    let options = DoctorOptions {
+        fix_mode: fix,
+        verbose: false,
+        json_output: true,
+    };
+    let mut doctor = Doctor::new(config, options);
+    doctor.run_diagnostics()
+}
+
+fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a ValidationResult> {
+    report.results.iter().find(|r| r.check_name == check_name)
+}
+
+/// Finding 2: `doctor --fix` "Re-activate profile" must honour the
+/// configured backup setting. With backups enabled, the real home file that
+/// gets replaced by a symlink has to be backed up first.
+#[test]
+fn doctor_fix_reactivate_backs_up_home_file_when_config_says_so() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_synced_file("work", ".zshrc", "stored content")
+        .with_env_override()
+        .build()?;
+
+    // Simulate the state the fix is offered for: the manifest tracks .zshrc
+    // but nothing is linked, and a real (untracked) home file sits there.
+    std::fs::remove_file(env.home_path(".zshrc"))?;
+    env.create_home_file(".zshrc", "original home content")?;
+    let mut tracking = env.load_tracking()?;
+    tracking.symlinks.clear();
+    env.save_tracking(&tracking)?;
+
+    let config = doctor_config(&env, "work", true);
+    let report = run_doctor(config, true)?;
+
+    // The link was recreated ...
+    env.assert_symlink_points_to(".zshrc", &env.profile_file_path("work", ".zshrc"));
+
+    // ... and the real home file was backed up before it was replaced.
+    let mut backup_files = Vec::new();
+    for session in std::fs::read_dir(&env.backup_dir)?.flatten() {
+        if session.path().is_dir() {
+            for f in std::fs::read_dir(session.path())?.flatten() {
+                backup_files.push(f.path());
+            }
+        }
+    }
+    let backed_up = backup_files
+        .iter()
+        .find(|p| p.file_name().is_some_and(|n| n == ".zshrc"))
+        .expect("no backup of .zshrc was created even though backups are enabled");
+    assert_eq!(
+        std::fs::read_to_string(backed_up)?,
+        "original home content",
+        "backup must hold the original home file content"
+    );
+
+    Ok(())
+}

@@ -1588,33 +1588,34 @@ impl Doctor {
         }
 
         // Check home directory write permissions
+        // (get_home_dir() honours DOTSTATE_TEST_HOME so tests never touch the
+        // real home; in production it resolves to dirs::home_dir())
         let start = Instant::now();
-        if let Some(home) = dirs::home_dir() {
-            let test_file = home.join(".dotstate_doctor_test");
-            match fs::write(&test_file, "test") {
-                Ok(()) => {
-                    let _ = fs::remove_file(&test_file);
-                    self.add_result(
-                        "Filesystem",
-                        "home_writable",
-                        "Home directory is writable",
-                        ValidationStatus::Pass,
-                        None,
-                        None,
-                        start,
-                    );
-                }
-                Err(e) => {
-                    self.add_result(
-                        "Filesystem",
-                        "home_writable",
-                        &format!("Home directory not writable: {e}"),
-                        ValidationStatus::Error,
-                        None,
-                        None,
-                        start,
-                    );
-                }
+        let home = crate::utils::get_home_dir();
+        let test_file = home.join(".dotstate_doctor_test");
+        match fs::write(&test_file, "test") {
+            Ok(()) => {
+                let _ = fs::remove_file(&test_file);
+                self.add_result(
+                    "Filesystem",
+                    "home_writable",
+                    "Home directory is writable",
+                    ValidationStatus::Pass,
+                    None,
+                    None,
+                    start,
+                );
+            }
+            Err(e) => {
+                self.add_result(
+                    "Filesystem",
+                    "home_writable",
+                    &format!("Home directory not writable: {e}"),
+                    ValidationStatus::Error,
+                    None,
+                    None,
+                    start,
+                );
             }
         }
 
@@ -1760,10 +1761,13 @@ impl Doctor {
                 if self.config.active_profile.is_empty() {
                     Ok(false)
                 } else {
+                    // Honour the configured backup setting: re-activation
+                    // replaces real home files with symlinks, and with
+                    // backups enabled those originals must be saved first.
                     ProfileService::activate_profile(
                         &self.config.repo_path,
                         &self.config.active_profile,
-                        false,
+                        self.config.backup_enabled,
                     )?;
                     Ok(true)
                 }
