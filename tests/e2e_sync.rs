@@ -238,6 +238,48 @@ fn e2e_remove_not_synced_file_returns_not_synced() -> Result<()> {
 }
 
 // ============================================================================
+// SYNC REQUIRES AN ORIGIN REMOTE
+// ============================================================================
+
+/// Sync must report a missing `origin` remote up front, instead of
+/// committing the changes and failing mid-sync at pull/push.
+#[test]
+fn e2e_sync_reports_missing_origin_before_committing() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("default")
+        .with_activated_profile("default")
+        .with_synced_file("default", ".testrc", "original\n")
+        .with_git()
+        .build()?;
+
+    // A new uncommitted change that sync would normally commit.
+    std::fs::write(env.repo_file_path("default/.new.txt"), "new\n")?;
+
+    let config = env.load_config()?;
+    let result = dotstate::services::GitService::sync(&config);
+
+    assert!(!result.success, "sync must fail without an origin remote");
+    assert!(
+        result.message.contains("No 'origin' remote"),
+        "sync must report the misconfigured repo up front, not fail \
+         mid-sync after committing: {}",
+        result.message
+    );
+
+    // No commit may have been created.
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&env.repo_path)
+        .output()
+        .expect("git should run");
+    assert!(
+        !head.status.success(),
+        "sync must not commit when the origin remote is missing"
+    );
+    Ok(())
+}
+
+// ============================================================================
 // MULTIPLE OPERATIONS - INTEGRATION
 // ============================================================================
 

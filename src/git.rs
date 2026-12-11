@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use git2::{build::RepoBuilder, Cred, FetchOptions, RemoteCallbacks, Repository, Signature};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::{debug, info, warn};
 
@@ -25,16 +25,29 @@ pub fn redact_credentials(url: &str) -> String {
 
 /// Remove credentials from a git URL.
 ///
+/// Only `https://` URLs carry credentials. The user portion of an SSH URL
+/// (`ssh://git@...`, `git@...`) is the SSH login name, not a secret, and
+/// must be preserved; an '@' in the path is part of the repository path.
+///
 /// Transforms:
 /// - `https://token@github.com/user/repo.git` -> `https://github.com/user/repo.git`
 /// - `https://user:pass@github.com/user/repo.git` -> `https://github.com/user/repo.git`
+/// - `ssh://git@github.com/user/repo.git` -> unchanged
+/// - `git@github.com:user/repo.git` -> unchanged
+/// - `https://github.com/user/repo@x.git` -> unchanged
 #[must_use]
 pub fn remove_credentials_from_url(url: &str) -> String {
-    if let Some(protocol_end) = url.find("://") {
-        let after_protocol = &url[protocol_end + 3..];
-        if let Some(at_pos) = after_protocol.find('@') {
-            let host_and_path = &after_protocol[at_pos + 1..];
-            return format!("{}://{}", &url[..protocol_end], host_and_path);
+    if let Some(rest) = url.strip_prefix("https://") {
+        if let Some(at_pos) = rest.find('@') {
+            // Only strip when the '@' is in the authority (before the first
+            // '/'), not when it is part of the repository path.
+            let in_authority = match rest.find('/') {
+                Some(slash) => at_pos < slash,
+                None => true,
+            };
+            if in_authority {
+                return format!("https://{}", &rest[at_pos + 1..]);
+            }
         }
     }
     url.to_string()
@@ -59,14 +72,23 @@ pub fn add_credentials_to_url(url: &str, token: &str) -> String {
     }
 }
 
-/// Check if a URL has embedded credentials.
+/// Check if a URL has embedded credentials (a token or password).
+///
+/// Only http(s) URLs carry credentials; the user portion of an SSH URL is
+/// the SSH login name, not a secret, and an '@' in the path is part of the
+/// repository path.
 #[must_use]
 pub fn url_has_credentials(url: &str) -> bool {
-    if let Some(protocol_end) = url.find("://") {
-        let after_protocol = &url[protocol_end + 3..];
-        return after_protocol.contains('@');
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    match rest {
+        Some(rest) => match rest.find('/') {
+            Some(slash) => rest[..slash].contains('@'),
+            None => rest.contains('@'),
+        },
+        None => false,
     }
-    false
 }
 
 /// Check if a URL is an SSH-based git URL.
@@ -171,7 +193,7 @@ impl GitManager {
                 .with_context(|| format!("Failed to open repository: {repo_path:?}"))?
         } else {
             // Initialize as a normal (non-bare) repository so it has a working directory
-            let mut repo = Repository::init(repo_path)
+            let repo = Repository::init(repo_path)
                 .with_context(|| format!("Failed to initialize repository: {repo_path:?}"))?;
 
             // Create .gitignore with common patterns for frequently changing files
@@ -179,9 +201,6 @@ impl GitManager {
 
             // Ensure default branch is "main" (git2 might use system default which could be "master")
             Self::ensure_main_branch(&repo)?;
-
-            // Configure the repository for better defaults
-            Self::configure_repo(&mut repo)?;
 
             repo
         };
@@ -279,19 +298,6 @@ impl GitManager {
             // No HEAD yet - this is fine, the first commit will create the branch
             // We can't set HEAD to a non-existent branch, so we'll handle it in commit_all
         }
-        Ok(())
-    }
-
-    /// Configure repository with proper defaults
-    fn configure_repo(repo: &mut Repository) -> Result<()> {
-        // Set up default branch name to "main" in git config
-        let mut config = repo.config().context("Failed to get repository config")?;
-
-        // Set init.defaultBranch to "main" so future operations use main
-        config
-            .set_str("init.defaultBranch", "main")
-            .context("Failed to set init.defaultBranch")?;
-
         Ok(())
     }
 
@@ -520,6 +526,9 @@ impl GitManager {
     /// Cleanup after a failed operation: abort any in-progress rebase and checkout the branch
     ///
     /// This ensures the repository is in a clean state after a failed pull/rebase.
+    /// The working tree is never rewritten: it holds the targets of the
+    /// user's live config symlinks (the project forbids `git reset --hard`
+    /// and `git checkout` in the storage repo).
     pub fn cleanup_failed_operation(&self, branch: &str) -> Result<()> {
         // Check if there's a rebase in progress and abort it
         let rebase_merge_dir = self.repo.path().join("rebase-merge");
@@ -558,9 +567,12 @@ impl GitManager {
                 .peel_to_commit()
                 .context("Failed to get branch commit")?;
 
-            // Reset working directory to match the branch
+            // Soft reset only: move the head to the branch commit without
+            // touching the index or the working tree. A hard reset would
+            // rewrite the working tree that holds the targets of the
+            // user's live config symlinks.
             self.repo
-                .reset(commit.as_object(), git2::ResetType::Hard, None)
+                .reset(commit.as_object(), git2::ResetType::Soft, None)
                 .context("Failed to reset to branch")?;
 
             info!("Checked out branch: {}", branch);
@@ -857,130 +869,56 @@ impl GitManager {
         }
     }
 
-    /// Pull from remote
-    pub fn pull(&self, remote_name: &str, branch: &str, token: Option<&str>) -> Result<()> {
-        use tracing::info;
-        info!("Pulling from remote: {} (branch: {})", remote_name, branch);
-
+    /// Check whether a remote has a given branch (like `git ls-remote --heads`).
+    ///
+    /// Used to tell a brand-new empty remote (no branches yet) apart from a
+    /// real failure when a pre-push pull could not fetch the branch.
+    pub fn remote_has_branch(
+        &self,
+        remote_name: &str,
+        branch: &str,
+        token: Option<&str>,
+    ) -> Result<bool> {
         let remote_url = self.get_remote_url(remote_name)?;
 
-        // Fetch step: use system git for SSH URLs, git2 for HTTPS
+        // Use system git for SSH URLs (libssh2 has compatibility issues with
+        // some SSH agents, matching the fetch/push paths).
         if is_ssh_url(&remote_url) {
-            fetch_via_cli(self.repo_workdir()?, remote_name, branch)?;
-        } else {
-            let mut remote = self
-                .repo
-                .find_remote(remote_name)
-                .with_context(|| format!("Remote '{remote_name}' not found"))?;
-
-            let mut callbacks = RemoteCallbacks::new();
-            let token_to_use = token
-                .map(std::string::ToString::to_string)
-                .or_else(|| Self::extract_token_from_url(&remote_url));
-            Self::setup_credentials(&mut callbacks, token_to_use);
-
-            let mut fetch_options = FetchOptions::new();
-            fetch_options.remote_callbacks(callbacks);
-
-            remote
-                .fetch(&[branch], Some(&mut fetch_options), None)
-                .with_context(|| format!("Failed to fetch from remote '{remote_name}'"))?;
+            let output = Command::new("git")
+                .args(["ls-remote", "--heads", remote_name, branch])
+                .current_dir(self.repo_workdir()?)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .context("Failed to run 'git ls-remote'. Is git installed?")?;
+            if !output.status.success() {
+                anyhow::bail!(
+                    "Failed to list remote branches from '{}': {}",
+                    remote_name,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            return Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty());
         }
 
-        // Check if FETCH_HEAD exists (remote might not have the branch yet)
-        let fetch_head = match self.repo.find_reference("FETCH_HEAD") {
-            Ok(ref_) => ref_,
-            Err(_) => {
-                // No remote commits yet, nothing to merge
-                return Ok(());
-            }
-        };
+        let mut remote = self
+            .repo
+            .find_remote(remote_name)
+            .with_context(|| format!("Remote '{remote_name}' not found"))?;
 
-        let fetch_commit = fetch_head
-            .peel_to_commit()
-            .context("Failed to peel FETCH_HEAD to commit")?;
+        let mut callbacks = RemoteCallbacks::new();
+        let token_to_use = token
+            .map(std::string::ToString::to_string)
+            .or_else(|| Self::extract_token_from_url(&remote_url));
+        Self::setup_credentials(&mut callbacks, token_to_use);
 
-        // Check if we have any local commits
-        let local_head = match self.repo.head() {
-            Ok(head) => head.peel_to_commit().ok(),
-            Err(_) => None,
-        };
-
-        // If we have local commits and remote commits, we need to merge
-        if let Some(local_commit) = local_head {
-            // Check if remote is ahead (different commits)
-            if local_commit.id() != fetch_commit.id() {
-                // Convert commit to annotated commit for merge
-                let annotated_commit = self
-                    .repo
-                    .find_annotated_commit(fetch_commit.id())
-                    .context("Failed to create annotated commit")?;
-
-                // Perform the merge
-                self.repo
-                    .merge(&[&annotated_commit], None, None)
-                    .context("Failed to merge")?;
-
-                // Get the index after merge
-                let mut index = self
-                    .repo
-                    .index()
-                    .context("Failed to get index after merge")?;
-
-                // Check if merge resulted in conflicts
-                if index.has_conflicts() {
-                    return Err(anyhow::anyhow!(
-                        "Merge conflicts detected. Please resolve manually."
-                    ));
-                }
-
-                // Write the index after merge
-                index.write().context("Failed to write index after merge")?;
-
-                // Create merge commit
-                let tree_id = index
-                    .write_tree()
-                    .context("Failed to write tree after merge")?;
-                let tree = self
-                    .repo
-                    .find_tree(tree_id)
-                    .context("Failed to find tree after merge")?;
-
-                // Get signature for commit
-                let signature = Self::get_signature()?;
-
-                // Create merge commit with both parents
-                self.repo
-                    .commit(
-                        Some("HEAD"),
-                        &signature,
-                        &signature,
-                        "Merge remote-tracking branch",
-                        &tree,
-                        &[&local_commit, &fetch_commit],
-                    )
-                    .context("Failed to commit merge")?;
-
-                // Clean up merge state
-                self.repo
-                    .cleanup_state()
-                    .context("Failed to cleanup merge state")?;
-            }
-        } else {
-            // No local commits, just update HEAD to point to remote
-            let branch_ref = format!("refs/heads/{branch}");
-            self.repo.reference(
-                &branch_ref,
-                fetch_commit.id(),
-                true,
-                "Update branch from remote",
-            )?;
-            self.repo.set_head(&branch_ref)?;
-            self.repo
-                .checkout_head(Some(git2::build::CheckoutBuilder::default().force()))?;
-        }
-
-        Ok(())
+        // Connect first (with credentials), then read the advertised refs:
+        // that is the libgit2 equivalent of `git ls-remote --heads`.
+        let connection = remote.connect_auth(git2::Direction::Fetch, Some(callbacks), None)?;
+        let heads = connection.list()?;
+        let wanted = format!("refs/heads/{branch}");
+        Ok(heads.iter().any(|head| head.name() == wanted.as_str()))
     }
 
     /// Pull changes from remote with rebase (instead of merge)
@@ -1143,14 +1081,17 @@ impl GitManager {
                         // Check for conflicts
                         let index = self.repo.index().context("Failed to get index")?;
                         if index.has_conflicts() {
-                            // Abort the rebase on conflict
+                            // Abort the rebase on conflict; the abort restores
+                            // the repo to its pre-pull state, so no manual
+                            // rebase steps apply.
                             self.abort_rebase(&mut rebase, branch);
                             return Err(anyhow::anyhow!(
-                                "Rebase conflicts detected. Please resolve manually:\n\
-                                1. Run 'git status' to see conflicted files\n\
-                                2. Edit files to resolve conflicts\n\
-                                3. Run 'git add <file>' for each resolved file\n\
-                                4. Run 'git rebase --continue'"
+                                "Rebase conflicts detected: the remote commits \
+                                 conflict with your local changes.\n\n\
+                                 The rebase was aborted and the repository was \
+                                 restored to its pre-pull state (your local \
+                                 commits are intact). Integrate the remote \
+                                 changes manually, then sync again."
                             ));
                         }
 
@@ -1375,11 +1316,16 @@ impl GitManager {
             .map_err(|_| anyhow::anyhow!("Remote '{remote_name}' has no URL"))?;
 
         let new_url = if embed_credentials {
-            if let Some(token) = token {
-                add_credentials_to_url(current_url, token)
-            } else {
-                // No token available, can't embed
-                return Ok(());
+            match token {
+                Some(token) => add_credentials_to_url(current_url, token),
+                // Embedding requested but no token available: this is a
+                // failure, not a silent success — the caller would log the
+                // setting as applied when it never was.
+                None => anyhow::bail!(
+                    "Cannot embed credentials in the remote URL: no GitHub token \
+                     available. Set DOTSTATE_GITHUB_TOKEN or configure a token, \
+                     or disable the embed_credentials_in_url setting."
+                ),
             }
         } else {
             remove_credentials_from_url(current_url)
@@ -1406,57 +1352,6 @@ impl GitManager {
             "Updated remote URL: embed_credentials={}",
             embed_credentials
         );
-        Ok(())
-    }
-
-    /// Update the token embedded in a remote URL
-    ///
-    /// This is useful when the user updates their GitHub token - the remote URL
-    /// needs to be updated to use the new token for authentication.
-    ///
-    /// # Arguments
-    /// * `remote_name` - Name of the remote (usually "origin")
-    /// * `new_token` - The new token to embed in the URL
-    pub fn update_remote_token(&mut self, remote_name: &str, new_token: &str) -> Result<()> {
-        let remote = self
-            .repo
-            .find_remote(remote_name)
-            .with_context(|| format!("Remote '{remote_name}' not found"))?;
-
-        let current_url = remote
-            .url()
-            .map_err(|_| anyhow::anyhow!("Remote '{remote_name}' has no URL"))?;
-
-        // Build new URL with updated token
-        let new_url = if current_url.starts_with("https://") {
-            // Check if there's already a token in the URL
-            if let Some(at_pos) = current_url.find('@') {
-                // Replace existing token: https://old_token@github.com/... -> https://new_token@github.com/...
-                let host_and_path = &current_url[at_pos + 1..];
-                format!("https://{new_token}@{host_and_path}")
-            } else {
-                // No token in URL, insert after https://
-                current_url.replacen("https://", &format!("https://{new_token}@"), 1)
-            }
-        } else {
-            // Not HTTPS, can't embed token
-            return Err(anyhow::anyhow!(
-                "Cannot update token for non-HTTPS remote URL: {current_url}"
-            ));
-        };
-
-        // Delete and recreate remote with new URL
-        self.repo
-            .remote_delete(remote_name)
-            .with_context(|| format!("Failed to delete remote '{remote_name}'"))?;
-
-        self.repo
-            .remote(remote_name, &new_url)
-            .with_context(|| format!("Failed to recreate remote '{remote_name}' with new URL"))?;
-
-        // Reconfigure tracking
-        self.configure_remote_tracking(remote_name)?;
-
         Ok(())
     }
 
@@ -1691,17 +1586,29 @@ impl GitManager {
     ///
     /// This is the preferred method for setting up a repository. It:
     /// 1. Checks if a valid repository already exists at the path
-    /// 2. Validates the remote URL matches (if `expected_remote_url` is provided)
-    /// 3. Either reuses the existing repo or clones fresh
+    /// 2. Validates the remote URL matches (if the existing repo has an `origin`)
+    /// 3. Reuses the existing repo when it matches, or replaces it with a fresh
+    ///    clone only after that clone has been verified (see step 4)
+    /// 4. When replacing, clones into a staging directory first and swaps it in
+    ///    only after the clone succeeds, so a failed clone never destroys the
+    ///    existing contents. A repo holding work that exists on no remote
+    ///    (uncommitted changes, local-only or unpushed commits) is never
+    ///    replaced: the call fails instead.
     ///
-    /// Returns `Ok((GitManager, was_existing))` where `was_existing` indicates if an
-    /// existing repository was reused.
+    /// Returns `Ok((GitManager, was_existing, backup))` where `was_existing`
+    /// indicates if an existing repository was reused, and `backup` is the
+    /// directory the replaced contents were moved to (kept, never deleted;
+    /// `None` when nothing was replaced).
     ///
     /// # Arguments
     /// * `url` - The remote URL to clone from (without token)
     /// * `path` - Local path for the repository
     /// * `token` - Optional GitHub token for authentication
-    pub fn clone_or_open(url: &str, path: &Path, token: Option<&str>) -> Result<(Self, bool)> {
+    pub fn clone_or_open(
+        url: &str,
+        path: &Path,
+        token: Option<&str>,
+    ) -> Result<(Self, bool, Option<PathBuf>)> {
         Self::clone_or_open_with_options(url, path, token, true)
     }
 
@@ -1712,12 +1619,17 @@ impl GitManager {
     /// * `path` - Local path for the repository
     /// * `token` - Optional GitHub token for authentication
     /// * `embed_credentials` - Whether to embed credentials in the URL
+    ///
+    /// # Returns
+    /// `Ok((GitManager, was_existing, backup))`; `backup` holds the replaced
+    /// directory when the clone replaced existing contents (kept, never
+    /// deleted), `None` otherwise.
     pub fn clone_or_open_with_options(
         url: &str,
         path: &Path,
         token: Option<&str>,
         embed_credentials: bool,
-    ) -> Result<(Self, bool)> {
+    ) -> Result<(Self, bool, Option<PathBuf>)> {
         // Check if repository already exists
         if path.join(".git").exists() {
             debug!(
@@ -1728,45 +1640,157 @@ impl GitManager {
             match Self::open_or_init(path) {
                 Ok(git_manager) => {
                     // Validate remote URL matches (comparing without credentials)
-                    if let Err(e) = git_manager.validate_remote_url("origin", url) {
-                        info!(
-                            "Existing repo remote mismatch: {}. Will remove and clone fresh.",
-                            e
-                        );
-                        // Remove and clone fresh
-                        std::fs::remove_dir_all(path)
-                            .with_context(|| format!("Failed to remove directory {path:?}"))?;
-                        let manager =
-                            Self::clone_with_options(url, path, token, embed_credentials)?;
-                        return Ok((manager, false));
+                    if git_manager.validate_remote_url("origin", url).is_ok() {
+                        info!("Using existing repository at {:?}", path);
+                        return Ok((git_manager, true, None));
                     }
 
-                    info!("Using existing repository at {:?}", path);
-                    return Ok((git_manager, true));
+                    // Remote mismatch: the repo would be replaced by a fresh clone.
+                    // Refuse when it holds work that exists on no remote.
+                    info!(
+                        "Existing repo remote mismatch at {:?}. Checking for local work before replacing.",
+                        path
+                    );
+                    Self::ensure_replaceable(&git_manager, path)?;
                 }
                 Err(e) => {
                     info!(
-                        "Failed to open existing repo at {:?}: {}. Will remove and clone fresh.",
+                        "Failed to open existing repo at {:?}: {}. Will replace with a fresh clone.",
                         path, e
                     );
-                    // Not a valid repo, remove it
-                    std::fs::remove_dir_all(path)
-                        .with_context(|| format!("Failed to remove directory {path:?}"))?;
                 }
             }
         } else if path.exists() {
-            // Directory exists but not a git repo, remove it
+            // Directory exists but is not a git repo; it will be replaced by the clone.
             info!(
-                "Directory exists at {:?} but is not a git repo. Removing.",
+                "Directory exists at {:?} but is not a git repo. Will replace with a fresh clone.",
                 path
             );
-            std::fs::remove_dir_all(path)
-                .with_context(|| format!("Failed to remove directory {path:?}"))?;
         }
 
-        // Clone fresh
-        let manager = Self::clone_with_options(url, path, token, embed_credentials)?;
-        Ok((manager, false))
+        if path.exists() {
+            // Something already sits at `path`. Clone into a staging directory
+            // and swap it in only after the clone succeeded, so a failed clone
+            // destroys nothing.
+            Self::clone_fresh_and_swap(url, path, token, embed_credentials)
+        } else {
+            // Clone fresh
+            let manager = Self::clone_with_options(url, path, token, embed_credentials)?;
+            Ok((manager, false, None))
+        }
+    }
+
+    /// Refuse to replace a repository that holds work present on no remote.
+    ///
+    /// Replacing the repo destroys its working tree and history; that is only
+    /// safe when every commit already exists on a remote and nothing is
+    /// uncommitted.
+    fn ensure_replaceable(git_manager: &GitManager, path: &Path) -> Result<()> {
+        if git_manager.has_uncommitted_changes()? {
+            anyhow::bail!(
+                "Repository at {path:?} points at a different remote and has uncommitted \
+                 changes. Commit or remove them, or move the repository aside, before \
+                 running setup again."
+            );
+        }
+
+        // Commits that exist on no remote would be lost by replacing the repo.
+        let has_commits = git_manager.repo().revparse_single("HEAD").is_ok();
+        if !has_commits {
+            return Ok(());
+        }
+
+        if !git_manager.has_remote("origin") {
+            anyhow::bail!(
+                "Repository at {path:?} has commits but no 'origin' remote, so they exist \
+                 nowhere else. Add a remote and push, or move the repository aside, before \
+                 running setup again."
+            );
+        }
+
+        let branch = git_manager
+            .get_current_branch()
+            .unwrap_or_else(|| "main".to_string());
+        if git_manager.has_unpushed_commits("origin", &branch)? {
+            anyhow::bail!(
+                "Repository at {path:?} has unpushed commits on '{branch}'. Push them, or \
+                 move the repository aside, before running setup again."
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Clone into a staging directory beside `path`, then swap it in for the
+    /// existing contents only after the clone succeeded.
+    ///
+    /// The old contents are moved aside only once a verified clone exists, and
+    /// restored if the swap fails. A failed clone leaves `path` untouched.
+    /// The moved-aside directory is kept (returned as `Some(backup)`) and
+    /// never deleted: see the note at the swap.
+    fn clone_fresh_and_swap(
+        url: &str,
+        path: &Path,
+        token: Option<&str>,
+        embed_credentials: bool,
+    ) -> Result<(Self, bool, Option<PathBuf>)> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create parent directory {parent:?}"))?;
+
+        // Unique staging directory (pid + nanoseconds); created empty so the
+        // clone can write into it.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging = parent.join(format!(".dotstate-clone-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&staging)
+            .with_context(|| format!("Failed to create staging directory {staging:?}"))?;
+
+        // Clone into staging. On failure the staging directory is removed and
+        // the original path is untouched.
+        if let Err(e) = Self::clone_with_options(url, &staging, token, embed_credentials) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+
+        // A verified clone exists - replace the old contents.
+        let backup = parent.join(format!(".dotstate-replaced-{}-{nanos}", std::process::id()));
+        if let Err(e) = std::fs::rename(path, &backup) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(anyhow::Error::new(e)
+                .context("Failed to move the existing directory aside for replacement"));
+        }
+        if let Err(e) = std::fs::rename(&staging, path) {
+            // Put the old contents back before giving up.
+            let _ = std::fs::rename(&backup, path);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(
+                anyhow::Error::new(e).context("Failed to move the cloned repository into place")
+            );
+        }
+        // Keep the replaced directory — never delete it. Several states
+        // reach this swap with no `ensure_replaceable` check at all (a
+        // damaged repo that still holds commits, a non-repo directory with
+        // user files), and even the checked branch cannot see ignored
+        // files, stashes, a detached HEAD or unpushed commits on other
+        // branches. Deleting the backup would destroy data with no copy;
+        // keep it and report where it is so the user can recover or remove
+        // it themselves.
+        warn!(
+            "The replaced directory was kept for recovery: {backup:?} \
+             (delete it manually once its contents are no longer needed)"
+        );
+
+        // Reopen at the final path: the clone's handle points at the staging
+        // directory, which no longer exists under that name.
+        let repo = Repository::open(path)
+            .with_context(|| format!("Failed to open cloned repository at {path:?}"))?;
+        Ok((Self { repo }, false, Some(backup)))
     }
 
     /// Validate that the repository's remote URL matches the expected URL.
@@ -1782,20 +1806,38 @@ impl GitManager {
             .url()
             .map_err(|_| anyhow::anyhow!("Remote '{remote_name}' has no URL"))?;
 
-        // Normalize URLs for comparison (remove token, trailing .git)
+        // Normalize URLs for comparison (remove scheme, credentials, port and
+        // trailing .git) so that https, ssh:// and scp-like forms of the same
+        // repository compare equal.
         let normalize = |url: &str| -> String {
             let mut normalized = url.to_lowercase();
 
-            // Remove token from URL (https://token@github.com -> https://github.com)
-            if let Some(at_pos) = normalized.find('@') {
-                if normalized.starts_with("https://") {
-                    normalized = format!("https://{}", &normalized[at_pos + 1..]);
-                }
+            // Split off the scheme. Without a scheme, a colon before the first
+            // slash is the scp-like host/path separator (git@host:path), not a
+            // port.
+            if let Some(pos) = normalized.find("://") {
+                normalized = normalized[pos + 3..].to_string();
+            } else if let Some(colon) = normalized.find(':') {
+                normalized = format!("{}/{}", &normalized[..colon], &normalized[colon + 1..]);
+            }
+
+            // Strip credentials/user (and any port) from the authority.
+            if let Some(slash) = normalized.find('/') {
+                let (authority, path) = normalized.split_at(slash);
+                let authority = match authority.rfind('@') {
+                    Some(at) => &authority[at + 1..],
+                    None => authority,
+                };
+                let authority = match authority.find(':') {
+                    Some(colon) => &authority[..colon],
+                    None => authority,
+                };
+                normalized = format!("{authority}{path}");
             }
 
             // Remove trailing .git
-            if normalized.ends_with(".git") {
-                normalized = normalized[..normalized.len() - 4].to_string();
+            if let Some(stripped) = normalized.strip_suffix(".git") {
+                normalized = stripped.to_string();
             }
 
             // Remove trailing slash
@@ -1898,16 +1940,20 @@ impl GitManager {
 
         // Clone with improved error handling
         let repo = builder.clone(&clone_url, path).map_err(|e| {
-            // Provide more detailed error message
+            // Provide more detailed error message. The URL is redacted:
+            // the error chain can reach user-facing output, and a token
+            // embedded in the URL must never be printed (CHANGELOG:
+            // credentials are redacted in all output).
             let error_msg = e.message();
             anyhow::anyhow!(
-                "Failed to clone repository from {url} to {path:?}\n\n\
+                "Failed to clone repository from {} to {path:?}\n\n\
                 Underlying error: {error_msg}\n\n\
                 Common causes:\n\
                 - Repository URL rewrite in .gitconfig (try: git config --global --unset url.git@github.com:.insteadOf)\n\
                 - Invalid or expired GitHub token\n\
                 - Network connectivity issues\n\
-                - Repository does not exist or is private and token lacks access"
+                - Repository does not exist or is private and token lacks access",
+                redact_credentials(url)
             )
         })?;
 
@@ -2063,10 +2109,21 @@ pub struct LocalRepoValidation {
 /// 3. Has a remote named "origin" configured
 #[must_use]
 pub fn validate_local_repo(path: &Path) -> LocalRepoValidation {
-    // Expand ~ to home directory
+    // Expand ~ to home directory, matching utils::expand_path: strip `~/`
+    // (or a bare `~`) before joining, so the remainder is always relative.
+    // Joining an absolute remainder would replace the home base and
+    // validate `/x` instead of `~/x`.
     let expanded_path = if path.starts_with("~") {
         if let Some(home) = dirs::home_dir() {
-            home.join(path.strip_prefix("~").unwrap_or(path))
+            let rest = path
+                .strip_prefix("~/")
+                .or_else(|_| path.strip_prefix("~"))
+                .unwrap_or(path);
+            if rest.as_os_str().is_empty() {
+                home
+            } else {
+                home.join(rest)
+            }
         } else {
             path.to_path_buf()
         }
@@ -2150,25 +2207,6 @@ pub fn validate_local_repo(path: &Path) -> LocalRepoValidation {
         error_message: None,
         warning_message,
     }
-}
-
-/// Expand ~ to home directory in a path string
-#[must_use]
-pub fn expand_path(path_str: &str) -> std::path::PathBuf {
-    if let Some(stripped) = path_str.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(stripped);
-        }
-    } else if let Some(stripped) = path_str.strip_prefix('~') {
-        // Handle case of just "~" or "~something" (without slash)
-        if let Some(home) = dirs::home_dir() {
-            if stripped.is_empty() {
-                return home;
-            }
-            return home.join(stripped);
-        }
-    }
-    std::path::PathBuf::from(path_str)
 }
 
 #[cfg(test)]
@@ -2298,6 +2336,46 @@ mod tests {
         assert!(!msg.contains("profile configuration"));
     }
 
+    /// `init.defaultBranch` is only consulted by `git init` when creating a
+    /// repository; no operation on an existing repo reads it. Writing it
+    /// after initialisation is a no-op and must not linger in the config.
+    #[test]
+    fn test_open_or_init_does_not_write_default_branch_key() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = GitManager::open_or_init(tmp.path()).unwrap();
+        let config = mgr.repo().config().unwrap();
+        let value: Result<String, _> = config.get_string("init.defaultBranch");
+        assert!(
+            value.is_err(),
+            "init.defaultBranch must not be written to a freshly initialised repo"
+        );
+    }
+
+    /// `~/x` must validate `<home>/x`, never `/x`: joining an absolute
+    /// remainder would replace the home base. The error message is the only
+    /// observable expansion point, so it pins the expansion.
+    #[test]
+    fn test_validate_local_repo_expands_tilde() {
+        let home = dirs::home_dir().expect("home dir");
+        let missing_name = "dotstate-tilde-test-nonexistent-xyz";
+        let missing = home.join(missing_name);
+        // Never mutate home: the probe path must not exist.
+        assert!(!missing.exists());
+
+        let tilde_path = Path::new("~/").join(missing_name);
+        let result = validate_local_repo(&tilde_path);
+        assert!(!result.is_valid);
+        let err = result.error_message.expect("must report the missing path");
+        assert!(
+            err.contains(&missing.display().to_string()),
+            "the error must show the home-expanded path: {err}"
+        );
+        assert!(
+            !err.contains(&format!(": /{missing_name}")),
+            "the error must not collapse ~/... to /...: {err}"
+        );
+    }
+
     #[test]
     fn test_validate_local_repo_nonexistent() {
         let result = validate_local_repo(Path::new("/nonexistent/path"));
@@ -2416,16 +2494,258 @@ mod tests {
         assert!(result.warning_message.is_some());
     }
 
+    /// Run a git command in `dir`; fail the test if it errors.
+    fn git_cmd(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git should run");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
     #[test]
-    fn test_expand_path() {
-        let home = dirs::home_dir().unwrap();
+    fn test_remote_has_branch() {
+        let tmp = TempDir::new().unwrap();
 
-        // Test ~ expansion
-        let expanded = expand_path("~/test");
-        assert_eq!(expanded, home.join("test"));
+        // Empty bare remote: no branches at all.
+        let remote = tmp.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git_cmd(&remote, &["init", "--bare", "-b", "main"]);
 
-        // Test without ~
-        let no_expand = expand_path("/absolute/path");
-        assert_eq!(no_expand, std::path::PathBuf::from("/absolute/path"));
+        let work = tmp.path().join("work");
+        let mgr = GitManager::open_or_init(&work).unwrap();
+        mgr.repo()
+            .remote("origin", remote.to_str().unwrap())
+            .unwrap();
+
+        assert!(
+            !mgr.remote_has_branch("origin", "main", None).unwrap(),
+            "an empty remote has no branches"
+        );
+
+        // Seed the remote with a `main` branch.
+        let seed = tmp.path().join("seed");
+        git_cmd(tmp.path(), &["clone", remote.to_str().unwrap(), "seed"]);
+        git_cmd(&seed, &["config", "user.name", "Test"]);
+        git_cmd(&seed, &["config", "user.email", "test@example.com"]);
+        git_cmd(&seed, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::write(seed.join("a.txt"), "a\n").unwrap();
+        git_cmd(&seed, &["add", "."]);
+        git_cmd(&seed, &["commit", "-m", "seed"]);
+        git_cmd(&seed, &["push", "-u", "origin", "main"]);
+
+        assert!(
+            mgr.remote_has_branch("origin", "main", None).unwrap(),
+            "the seeded branch must be visible"
+        );
+        assert!(
+            !mgr.remote_has_branch("origin", "other", None).unwrap(),
+            "a branch the remote does not have must not match"
+        );
+    }
+
+    /// With `embed_credentials = false` the clone must not put the token
+    /// into the origin URL; push/pull then authenticate with the token
+    /// directly (via callbacks). This is what the setup flow relies on when
+    /// `embed_credentials_in_url` is disabled.
+    #[test]
+    fn test_clone_without_embedding_keeps_origin_clean() {
+        let tmp = TempDir::new().unwrap();
+        let remote = tmp.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git_cmd(&remote, &["init", "--bare", "-b", "main"]);
+
+        // Seed one commit so the clone has content to check out.
+        let seed = tmp.path().join("seed");
+        git_cmd(tmp.path(), &["clone", remote.to_str().unwrap(), "seed"]);
+        git_cmd(&seed, &["config", "user.name", "Test"]);
+        git_cmd(&seed, &["config", "user.email", "test@example.com"]);
+        git_cmd(&seed, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::write(seed.join("a.txt"), "a\n").unwrap();
+        git_cmd(&seed, &["add", "."]);
+        git_cmd(&seed, &["commit", "-m", "seed"]);
+        git_cmd(&seed, &["push", "-u", "origin", "main"]);
+
+        let path = tmp.path().join("clone");
+        let (mgr, was_existing, _) = GitManager::clone_or_open_with_options(
+            remote.to_str().unwrap(),
+            &path,
+            Some("ghp_secret"),
+            false,
+        )
+        .unwrap();
+
+        assert!(!was_existing);
+        let origin = mgr.get_remote_url("origin").unwrap();
+        assert!(
+            !origin.contains("ghp_secret"),
+            "origin must not contain the token: {origin}"
+        );
+        assert_eq!(origin, remote.to_str().unwrap());
+    }
+
+    /// The libgit2 clone error must redact the token in the URL, like the
+    /// SSH clone path already does (CHANGELOG: credentials are redacted in
+    /// all output).
+    #[test]
+    fn test_clone_error_redacts_credentials() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("clone");
+        // Port 1 on loopback: connection refused without any DNS lookup.
+        let result = GitManager::clone_with_options(
+            "https://ghp_secret@127.0.0.1:1/nope.git",
+            &path,
+            None,
+            false,
+        );
+        let msg = match result {
+            Ok(_) => panic!("clone must fail against a closed port"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            !msg.contains("ghp_secret"),
+            "the error must not leak the token: {msg}"
+        );
+        assert!(
+            msg.contains("***"),
+            "the error must redact the credentials: {msg}"
+        );
+    }
+
+    /// `remove_credentials_from_url` must only touch `https://` URLs: the
+    /// user portion of an SSH URL (`ssh://git@...`, `git@...`) is the SSH
+    /// login name, not a secret, and stripping it corrupts the remote.
+    #[test]
+    fn test_remove_credentials_from_url() {
+        // Token embedded in an https URL: stripped.
+        assert_eq!(
+            remove_credentials_from_url("https://ghp_secret@github.com/user/repo.git"),
+            "https://github.com/user/repo.git"
+        );
+        // user:password embedded in an https URL: stripped.
+        assert_eq!(
+            remove_credentials_from_url("https://user:pass@github.com/user/repo.git"),
+            "https://github.com/user/repo.git"
+        );
+        // An '@' in the path is not a credential: untouched.
+        assert_eq!(
+            remove_credentials_from_url("https://github.com/user/repo@x.git"),
+            "https://github.com/user/repo@x.git"
+        );
+        // Clean https URL: untouched.
+        assert_eq!(
+            remove_credentials_from_url("https://github.com/user/repo.git"),
+            "https://github.com/user/repo.git"
+        );
+        // ssh:// user name: not a credential, untouched.
+        assert_eq!(
+            remove_credentials_from_url("ssh://git@github.com/user/repo.git"),
+            "ssh://git@github.com/user/repo.git"
+        );
+        // scp-like form: untouched.
+        assert_eq!(
+            remove_credentials_from_url("git@github.com:user/repo.git"),
+            "git@github.com:user/repo.git"
+        );
+    }
+
+    /// `url_has_credentials` makes the same distinction: only an '@' in
+    /// the authority of an http(s) URL counts as embedded credentials.
+    #[test]
+    fn test_url_has_credentials() {
+        assert!(url_has_credentials(
+            "https://ghp_secret@github.com/user/repo.git"
+        ));
+        assert!(url_has_credentials(
+            "https://user:pass@github.com/user/repo.git"
+        ));
+        assert!(!url_has_credentials("https://github.com/user/repo.git"));
+        // '@' in the path is not a credential.
+        assert!(!url_has_credentials("https://github.com/user/repo@x.git"));
+        // The ssh user name is not a credential.
+        assert!(!url_has_credentials("ssh://git@github.com/user/repo.git"));
+        assert!(!url_has_credentials("git@github.com:user/repo.git"));
+    }
+
+    /// Requesting embedding with no token available must fail: returning
+    /// `Ok` is indistinguishable from "URL already correct", and the caller
+    /// would log the setting as applied when it never was.
+    #[test]
+    fn test_update_remote_credentials_no_token_is_error() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = GitManager::open_or_init(tmp.path()).unwrap();
+        mgr.repo()
+            .remote("origin", "https://github.com/user/repo.git")
+            .unwrap();
+
+        // Embedding requested but no token available: must error.
+        let result = mgr.update_remote_credentials("origin", None, true);
+        assert!(
+            result.is_err(),
+            "must error when no token is available for embedding"
+        );
+        assert_eq!(
+            mgr.get_remote_url("origin").unwrap(),
+            "https://github.com/user/repo.git",
+            "the URL must be untouched after the error"
+        );
+
+        // With a token: embedded.
+        mgr.update_remote_credentials("origin", Some("ghp_new"), true)
+            .unwrap();
+        assert_eq!(
+            mgr.get_remote_url("origin").unwrap(),
+            "https://ghp_new@github.com/user/repo.git"
+        );
+
+        // Embedding disabled: credentials removed, no token needed.
+        mgr.update_remote_credentials("origin", None, false)
+            .unwrap();
+        assert_eq!(
+            mgr.get_remote_url("origin").unwrap(),
+            "https://github.com/user/repo.git"
+        );
+    }
+
+    /// Cleanup after a failed operation must never rewrite the working
+    /// tree: it holds the targets of the user's live config symlinks. An
+    /// uncommitted modification survives the cleanup. The repo has an
+    /// `origin` remote, like the real failed-pull case (no network is
+    /// touched: cleanup never contacts the remote).
+    #[test]
+    fn test_cleanup_failed_operation_preserves_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let repo_path = tmp.path();
+        let mut mgr = GitManager::open_or_init(repo_path).unwrap();
+        mgr.add_remote("origin", "https://github.com/user/repo.git")
+            .unwrap();
+        std::fs::write(repo_path.join("tracked.txt"), "committed\n").unwrap();
+        mgr.commit_all("initial").unwrap();
+        let branch = mgr.get_current_branch().expect("branch after commit");
+
+        // Uncommitted modification in the working tree.
+        std::fs::write(repo_path.join("tracked.txt"), "modified worktree\n").unwrap();
+
+        mgr.cleanup_failed_operation(&branch).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(repo_path.join("tracked.txt")).unwrap(),
+            "modified worktree\n",
+            "cleanup must not rewrite the working tree"
+        );
+        // The commit is still there and HEAD is on the branch.
+        assert_eq!(mgr.get_current_branch().as_deref(), Some(branch.as_str()));
+        // The modification survived as an uncommitted change: preserved and
+        // ready to retry.
+        assert!(
+            mgr.has_uncommitted_changes().unwrap(),
+            "the preserved modification must still be uncommitted"
+        );
     }
 }

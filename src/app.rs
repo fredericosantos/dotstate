@@ -253,10 +253,27 @@ impl App {
                     }
                     Ok(Err(e)) => {
                         error!("Setup step failed: {}", e);
+                        // No step result arrived, so decide from the recorded
+                        // setup state: only delete the repo directory when
+                        // this setup run created it (never after Complete).
+                        let cleanup_repo = {
+                            let state = self.storage_setup_screen.get_state();
+                            let failed_step = match &state.step {
+                                crate::screens::storage_setup::StorageSetupStep::Processing(s) => {
+                                    *s
+                                }
+                                // Unknown step: treat as Complete (do not clean).
+                                _ => crate::ui::GitHubSetupStep::Complete,
+                            };
+                            crate::services::StorageSetupService::should_cleanup_repo(
+                                state.setup_data.as_ref(),
+                                failed_step,
+                            )
+                        };
                         crate::services::StorageSetupService::cleanup_failed_setup(
                             &mut self.config,
                             &self.config_path,
-                            true,
+                            cleanup_repo,
                         );
                         self.storage_setup_screen.get_state_mut().error_message =
                             Some(format!("Setup failed: {e}"));
@@ -1143,6 +1160,9 @@ impl App {
                     is_private,
                     delay_until: None,
                     is_new_repo: false,
+                    // Nothing created locally yet; the clone/init steps
+                    // record whether they created the repo directory.
+                    created_local_dir: false,
                 };
 
                 let state = self.storage_setup_screen.get_state_mut();
@@ -1194,13 +1214,18 @@ impl App {
                             github.token = Some(token.clone());
                         }
 
-                        // Update the git remote URL with new token
+                        // Update the git remote URL with the new token,
+                        // honouring the embed_credentials_in_url setting
+                        // (same path as the settings toggle).
                         if self.config.repo_path.exists() {
+                            let embed = self.config.embed_credentials_in_url;
                             match crate::git::GitManager::open_or_init(&self.config.repo_path) {
                                 Ok(mut git_manager) => {
-                                    if let Err(e) =
-                                        git_manager.update_remote_token("origin", &token)
-                                    {
+                                    if let Err(e) = git_manager.update_remote_credentials(
+                                        "origin",
+                                        Some(&token),
+                                        embed,
+                                    ) {
                                         // Non-fatal: log warning but continue
                                         warn!("Failed to update remote URL with new token: {}", e);
                                     }
@@ -1651,6 +1676,9 @@ impl App {
                 // Clear the step handle - setup failed
                 self.setup_step_handle = None;
 
+                // `cleanup_repo` is the failing step's effective decision:
+                // true only when the step itself created the repo directory
+                // (see the step handlers and `should_cleanup_repo`).
                 crate::services::StorageSetupService::cleanup_failed_setup(
                     &mut self.config,
                     &self.config_path,

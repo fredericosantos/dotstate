@@ -54,6 +54,11 @@ pub struct GitHubSetupData {
     pub is_private: bool, // Repository visibility (true = private, false = public)
     pub delay_until: Option<std::time::Instant>, // For delays between steps
     pub is_new_repo: bool, // Whether we're creating a new repo (vs cloning existing)
+    /// Whether this setup run created the local repo directory itself.
+    /// Only a directory created by setup may be deleted when a step fails;
+    /// a directory that existed before, or a repo cloned over an existing
+    /// one, may hold the user's work.
+    pub created_local_dir: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
