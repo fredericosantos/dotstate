@@ -223,7 +223,10 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     let mut files_copied = 0;
     let mut dirs_copied = 0;
     let mut symlinks_copied = 0;
-    let mut skipped = 0;
+    // Skipped symlinks are a failure, not a silent success: callers treat
+    // this as "fully copied" (backup, restore, repo add) and would report
+    // success while content is missing.
+    let mut skipped: Vec<String> = Vec::new();
 
     for entry in fs::read_dir(src).with_context(|| format!("Failed to read directory: {src:?}"))? {
         let entry = entry?;
@@ -252,7 +255,7 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
                                 "Failed to create symlink {:?} -> {:?}: {}",
                                 dst_path, link_target, e
                             );
-                            skipped += 1;
+                            skipped.push(format!("{dst_path:?} -> {link_target:?}: {e}"));
                             continue;
                         }
                     }
@@ -271,7 +274,7 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
                                 "Failed to create symlink {:?} -> {:?}: {}",
                                 dst_path, link_target, e
                             );
-                            skipped += 1;
+                            skipped.push(format!("{dst_path:?} -> {link_target:?}: {e}"));
                             continue;
                         }
                     }
@@ -279,7 +282,7 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
                 }
                 Err(e) => {
                     warn!("Failed to read symlink target for {:?}: {}", path, e);
-                    skipped += 1;
+                    skipped.push(format!("{path:?}: {e}"));
                 }
             }
         } else if file_type.is_dir() {
@@ -303,8 +306,25 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 
     debug!(
         "Directory copy complete: {:?} -> {:?} ({} files, {} dirs, {} symlinks, {} skipped)",
-        src, dst, files_copied, dirs_copied, symlinks_copied, skipped
+        src,
+        dst,
+        files_copied,
+        dirs_copied,
+        symlinks_copied,
+        skipped.len()
     );
+
+    if !skipped.is_empty() {
+        let preview: Vec<String> = skipped.iter().take(5).cloned().collect();
+        let mut message = format!(
+            "Copied {src:?} to {dst:?} but {} symlink(s) could not be preserved",
+            skipped.len()
+        );
+        if skipped.len() > preview.len() {
+            message.push_str(&format!(" (showing {} of {})", preview.len(), skipped.len()));
+        }
+        return Err(anyhow::anyhow!("{message}: {}", preview.join("; ")));
+    }
 
     Ok(())
 }
@@ -568,6 +588,65 @@ mod tests {
             std::fs::read_to_string(dest.join("nested/c.txt")).unwrap(),
             "c"
         );
+    }
+
+    #[test]
+    fn test_copy_dir_all_fails_when_a_symlink_is_skipped() {
+        let temp_dir = TempDir::new().unwrap();
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // A real file and a symlink inside src.
+        let target = src.join("target.txt");
+        File::create(&target)
+            .unwrap()
+            .write_all(b"content")
+            .unwrap();
+        std::os::unix::fs::symlink(&target, src.join("link")).unwrap();
+
+        // Pre-create dst/link as a directory: the existing-entry cleanup
+        // uses remove_file, which cannot remove a directory, so creating
+        // the symlink fails and the entry is skipped.
+        std::fs::create_dir_all(dst.join("link")).unwrap();
+
+        let result = copy_dir_all(&src, &dst);
+        assert!(
+            result.is_err(),
+            "a skipped symlink must fail the copy, not report success"
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("link"),
+            "the error must name the skipped entry, got: {err}"
+        );
+
+        // The regular file was still copied.
+        assert!(dst.join("target.txt").exists());
+    }
+
+    #[test]
+    fn test_copy_dir_all_preserves_symlinks() {
+        let temp_dir = TempDir::new().unwrap();
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let target = src.join("target.txt");
+        File::create(&target)
+            .unwrap()
+            .write_all(b"content")
+            .unwrap();
+        std::os::unix::fs::symlink(&target, src.join("link")).unwrap();
+
+        copy_dir_all(&src, &dst).unwrap();
+
+        // The symlink is preserved as a symlink pointing at the same
+        // target string, and resolves through the copy.
+        let copied_link = dst.join("link");
+        assert!(copied_link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_link(&copied_link).unwrap(), target);
+        assert_eq!(std::fs::read_to_string(&copied_link).unwrap(), "content");
     }
 
     #[test]
