@@ -454,6 +454,9 @@ fn cmd_add(
 
     // For non-custom, get package_name (defaults to binary)
     let pkg_name = if is_custom {
+        if package_name.is_some() {
+            print_warning("--package-name has no effect for the custom manager; ignoring it");
+        }
         String::new()
     } else {
         match package_name {
@@ -579,6 +582,9 @@ fn cmd_add_common(
     };
 
     let pkg_name = if is_custom {
+        if package_name.is_some() {
+            print_warning("--package-name has no effect for the custom manager; ignoring it");
+        }
         String::new()
     } else {
         match package_name {
