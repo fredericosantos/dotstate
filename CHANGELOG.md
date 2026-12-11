@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [0.5.0-fsx.1] - 2026-12-11
+
+First release of the fredericosantos/dotstate fork. Versions are `X.Y.Z-fsx.N`; updates come from this fork's GitHub releases.
+
 ### Added
 
 - **CLI**: `dotstate add` and `dotstate remove` take `--profile <name>` and act on any profile, active or not, with no profile switch. `--profile` and `--common` cannot be combined.
