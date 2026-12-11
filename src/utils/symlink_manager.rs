@@ -1193,7 +1193,21 @@ impl SymlinkManager {
             return Ok(operations);
         }
 
-        // Update each symlink
+        // Start a backup session: removing the old link restores the user's
+        // original from its backup onto the target, and `create_symlink`
+        // must back that file up again before replacing it. Without a
+        // session the restored original would be deleted with no copy left.
+        if self.backup_enabled && self.backup_session.is_none() {
+            if let Some(ref backup_mgr) = self.backup_manager {
+                self.backup_session = Some(backup_mgr.create_backup_session()?);
+                debug!("Created backup session: {:?}", self.backup_session);
+            }
+        }
+
+        // Update each symlink. The tracking entry for a target is rewritten
+        // right after its remove/create pair, so tracking never claims a link
+        // that was not created and never keeps an entry whose source folder
+        // is gone.
         for symlink in &profile_symlinks {
             // Calculate new source path
             let relative_path = match symlink.source.strip_prefix(&old_profile_path) {
@@ -1212,40 +1226,74 @@ impl SymlinkManager {
             let relative_name = relative_path.to_string_lossy().to_string();
 
             // Remove old symlink
-            let remove_op = self.remove_symlink(symlink)?;
+            let remove_op = match self.remove_symlink(symlink) {
+                Ok(op) => op,
+                Err(e) => {
+                    // Persist what has been rewritten so far, then fail.
+                    let _ = self.save_tracking();
+                    return Err(e.context(format!(
+                        "Failed to remove the old symlink for {:?}",
+                        symlink.target
+                    )));
+                }
+            };
             operations.push(remove_op);
 
             // Create new symlink pointing to new source
-            let create_op = self.create_symlink(&new_source, &symlink.target, &relative_name)?;
+            let create_op =
+                match self.create_symlink(&new_source, &symlink.target, &relative_name) {
+                    Ok(op) => op,
+                    Err(e) => {
+                        // The old link is already gone: drop its entry so
+                        // tracking does not claim a link that no longer
+                        // exists, then fail.
+                        self.tracking.symlinks.retain(|s| s.target != symlink.target);
+                        let _ = self.save_tracking();
+                        return Err(e.context(format!(
+                            "Failed to re-link {:?} after renaming the profile",
+                            symlink.target
+                        )));
+                    }
+                };
+
+            // Replace this target's entry with one that matches the disk.
+            self.tracking.symlinks.retain(|s| s.target != symlink.target);
+            if matches!(
+                create_op.status,
+                OperationStatus::Success | OperationStatus::Skipped(_)
+            ) {
+                self.tracking.symlinks.push(TrackedSymlink {
+                    target: symlink.target.clone(),
+                    source: new_source,
+                    created_at: symlink.created_at,
+                    // Keep the oldest backup that still exists: it holds the
+                    // user's original. The restore moved the old backup onto
+                    // the target in the normal flow, so it is usually gone
+                    // and the re-linked backup takes its place.
+                    backup: symlink
+                        .backup
+                        .clone()
+                        .filter(|p| p.exists())
+                        .or_else(|| create_op.backup.clone()),
+                });
+            } else {
+                let status = match &create_op.status {
+                    OperationStatus::Failed(msg) => msg.clone(),
+                    other => format!("{other:?}"),
+                };
+                warn!(
+                    "Profile rename: {} was not re-linked ({status}); its tracking entry was dropped",
+                    symlink.target.display()
+                );
+            }
+
             operations.push(create_op);
         }
 
-        // Update tracking: remove old entries and add new ones
+        // Safety net: no entry may still point into the renamed folder.
         self.tracking
             .symlinks
             .retain(|s| !s.source.starts_with(&old_profile_path));
-
-        // Add updated entries
-        for symlink in &profile_symlinks {
-            let relative_path = match symlink.source.strip_prefix(&old_profile_path) {
-                Ok(path) => path,
-                Err(e) => {
-                    error!(
-                        "Failed to get relative path from {:?}: {}",
-                        symlink.source, e
-                    );
-                    continue;
-                }
-            };
-            let new_source = new_profile_path.join(relative_path);
-
-            self.tracking.symlinks.push(TrackedSymlink {
-                target: symlink.target.clone(),
-                source: new_source,
-                created_at: symlink.created_at,
-                backup: symlink.backup.clone(),
-            });
-        }
 
         // Update active profile name if this was the active profile
         if self.tracking.active_profile == old_name {
