@@ -99,7 +99,7 @@ impl ProfileService {
     /// * `name` - Name for the new profile.
     /// * `description` - Optional description.
     /// * `inherits` - Optional parent profile to inherit from.
-    /// * `copy_from` - Optional index of profile to copy files from.
+    /// * `copy_from` - Optional name of the profile to copy files from.
     ///
     /// # Returns
     ///
@@ -109,7 +109,7 @@ impl ProfileService {
         name: &str,
         description: Option<String>,
         inherits: Option<String>,
-        copy_from: Option<usize>,
+        copy_from: Option<String>,
     ) -> Result<String> {
         // Validate and sanitize profile name
         let sanitized_name = sanitize_profile_name(name);
@@ -124,6 +124,21 @@ impl ProfileService {
         if let Err(e) = validate_profile_name(&sanitized_name, &existing_names) {
             return Err(anyhow::anyhow!("Invalid profile name: {e}"));
         }
+
+        // Resolve the copy source by name before touching disk. Callers used to
+        // pass an index, but the screen's list is in tree order while the manifest
+        // keeps its own order, so an index could address the wrong profile.
+        let copy_source = copy_from
+            .as_ref()
+            .map(|source_name| {
+                manifest
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == *source_name)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("Profile '{source_name}' not found"))
+            })
+            .transpose()?;
 
         // Check if profile folder exists but is not in manifest
         let profile_path = repo_path.join(&sanitized_name);
@@ -147,34 +162,30 @@ impl ProfileService {
         }
 
         // Copy files from source profile if specified
-        let synced_files = if let Some(source_idx) = copy_from {
-            if let Some(source_profile) = manifest.profiles.get(source_idx) {
-                let source_profile_path = repo_path.join(&source_profile.name);
+        let synced_files = if let Some(source_profile) = &copy_source {
+            let source_profile_path = repo_path.join(&source_profile.name);
 
-                // Copy all files from source profile
-                for file in &source_profile.synced_files {
-                    let source_file = source_profile_path.join(file);
-                    let dest_file = profile_path.join(file);
+            // Copy all files from source profile
+            for file in &source_profile.synced_files {
+                let source_file = source_profile_path.join(file);
+                let dest_file = profile_path.join(file);
 
-                    if source_file.exists() {
-                        // Create parent directories
-                        if let Some(parent) = dest_file.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
+                if source_file.exists() {
+                    // Create parent directories
+                    if let Some(parent) = dest_file.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
 
-                        // Copy file or directory
-                        if source_file.is_dir() {
-                            crate::file_manager::copy_dir_all(&source_file, &dest_file)?;
-                        } else {
-                            std::fs::copy(&source_file, &dest_file)?;
-                        }
+                    // Copy file or directory
+                    if source_file.is_dir() {
+                        crate::file_manager::copy_dir_all(&source_file, &dest_file)?;
+                    } else {
+                        std::fs::copy(&source_file, &dest_file)?;
                     }
                 }
-
-                source_profile.synced_files.clone()
-            } else {
-                Vec::new()
             }
+
+            source_profile.synced_files.clone()
         } else {
             Vec::new()
         };
@@ -711,6 +722,60 @@ mod tests {
         let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
         assert!(!manifest.has_profile("work"));
         assert!(manifest.has_profile("main"));
+    }
+
+    /// A repo whose `src` profile has one recorded synced file on disk.
+    fn repo_with_source_profile() -> TempDir {
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path();
+        let mut manifest = ProfileManifest::default();
+        manifest.add_profile("src".to_string(), None);
+        manifest.save(repo).unwrap();
+        std::fs::create_dir_all(repo.join("src").join(".config")).unwrap();
+        std::fs::write(repo.join("src").join(".config").join("file"), "content").unwrap();
+        let mut manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        manifest
+            .update_synced_files("src", vec![".config/file".to_string()])
+            .unwrap();
+        manifest.save(repo).unwrap();
+        temp_dir
+    }
+
+    #[test]
+    fn test_create_profile_copy_from_copies_source_files_by_name() {
+        let dir = repo_with_source_profile();
+        let repo = dir.path();
+
+        // The source is addressed by name, not by an index into some other order.
+        let created =
+            ProfileService::create_profile(repo, "dst", None, None, Some("src".to_string()))
+                .unwrap();
+        assert_eq!(created, "dst");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("dst").join(".config").join("file")).unwrap(),
+            "content"
+        );
+
+        let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        let dst = manifest.profiles.iter().find(|p| p.name == "dst").unwrap();
+        assert_eq!(dst.synced_files, vec![".config/file".to_string()]);
+    }
+
+    #[test]
+    fn test_create_profile_copy_from_unknown_profile_fails() {
+        let dir = repo_with_source_profile();
+        let repo = dir.path();
+
+        let result =
+            ProfileService::create_profile(repo, "dst", None, None, Some("ghost".to_string()));
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("ghost"));
+        assert!(
+            !repo.join("dst").exists(),
+            "a rejected create must not leave a folder behind"
+        );
+        let manifest = ProfileManifest::load_or_backfill(repo).unwrap();
+        assert!(!manifest.has_profile("dst"));
     }
 
     /// Points `DOTSTATE_TEST_HOME` / `DOTSTATE_TEST_CONFIG_DIR` at a temp tree

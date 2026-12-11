@@ -49,7 +49,7 @@ pub enum ProfileAction {
         name: String,
         description: Option<String>,
         inherits: Option<String>,
-        copy_from: Option<usize>,
+        copy_from: Option<String>,
     },
     /// Switch to a different profile
     SwitchProfile { name: String },
@@ -212,7 +212,7 @@ impl ManageProfilesScreen {
         name: &str,
         description: Option<String>,
         inherits: Option<String>,
-        copy_from: Option<usize>,
+        copy_from: Option<String>,
     ) -> Result<ActionResult> {
         info!("Creating profile: {} (inherits: {:?})", name, inherits);
 
@@ -1466,7 +1466,16 @@ impl Screen for ManageProfilesScreen {
                                                         .get(idx)
                                                         .map(|p| p.name.clone())
                                                 });
-                                            let copy_from = self.state.create_copy_from;
+                                            // Resolve the copy source to a name here: the
+                                            // picker indexes the tree-ordered list, which is
+                                            // not the manifest order the service used to read.
+                                            let copy_from =
+                                                self.state.create_copy_from.and_then(|idx| {
+                                                    self.state
+                                                        .profiles
+                                                        .get(idx)
+                                                        .map(|p| p.name.clone())
+                                                });
 
                                             // Reset state
                                             self.state.popup_type = ProfilePopupType::None;

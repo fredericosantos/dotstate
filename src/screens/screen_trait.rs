@@ -194,8 +194,8 @@ pub enum ScreenAction {
         description: Option<String>,
         /// Optional parent profile to inherit from.
         inherits: Option<String>,
-        /// Index of profile to copy from.
-        copy_from: Option<usize>,
+        /// Name of the profile to copy files from.
+        copy_from: Option<String>,
     },
     /// Switch to a different profile by name.
     SwitchProfile {
