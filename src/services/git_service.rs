@@ -9,15 +9,6 @@ use anyhow::Result;
 use std::path::Path;
 use tracing::warn;
 
-/// Result of checking for changes that need to be pushed.
-#[derive(Debug, Clone, Default)]
-pub struct ChangesCheckResult {
-    /// Whether there are any changes to push.
-    pub has_changes: bool,
-    /// List of changed files with their status (e.g., "M filename").
-    pub changed_files: Vec<String>,
-}
-
 /// Result of a sync operation.
 #[derive(Debug)]
 pub struct SyncResult {
@@ -51,58 +42,6 @@ pub struct GitStatus {
 pub struct GitService;
 
 impl GitService {
-    /// Check for changes that need to be pushed to remote.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Application configuration containing repo settings.
-    ///
-    /// # Returns
-    ///
-    /// A `ChangesCheckResult` containing information about pending changes.
-    #[must_use]
-    pub fn check_changes_to_push(config: &Config) -> ChangesCheckResult {
-        let mut result = ChangesCheckResult::default();
-
-        // Check if repository is configured and repo exists
-        if !config.is_repo_configured() {
-            return result;
-        }
-
-        let repo_path = &config.repo_path;
-        if !repo_path.exists() {
-            return result;
-        }
-
-        // Open git repository
-        let git_mgr = match GitManager::open_or_init(repo_path) {
-            Ok(mgr) => mgr,
-            Err(_) => return result,
-        };
-
-        // Get changed files (this includes both uncommitted and unpushed)
-        if let Ok(files) = git_mgr.get_changed_files() {
-            result.has_changes = !files.is_empty();
-            result.changed_files = files;
-        } else {
-            // Fallback to old method if get_changed_files fails
-            // Check for uncommitted changes
-            let has_uncommitted = git_mgr.has_uncommitted_changes().unwrap_or(false);
-
-            // Check for unpushed commits
-            let branch = git_mgr
-                .get_current_branch()
-                .unwrap_or_else(|| "main".to_string());
-            let has_unpushed = git_mgr
-                .has_unpushed_commits("origin", &branch)
-                .unwrap_or(false);
-
-            result.has_changes = has_uncommitted || has_unpushed;
-        }
-
-        result
-    }
-
     /// Fetch updates and check comprehensive status (uncommitted + ahead/behind).
     ///
     /// # Arguments
@@ -564,14 +503,6 @@ impl GitService {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-
-    #[test]
-    fn test_check_changes_unconfigured() {
-        let config = Config::default();
-        let result = GitService::check_changes_to_push(&config);
-        assert!(!result.has_changes);
-        assert!(result.changed_files.is_empty());
-    }
 
     #[test]
     fn test_load_changed_files_nonexistent() {
