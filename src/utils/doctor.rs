@@ -1741,9 +1741,21 @@ impl Doctor {
     fn apply_single_fix(&mut self, action: &str) -> Result<bool> {
         match action {
             "Sync activation state" => {
-                let mut config = self.config.clone();
-                config.profile_activated = false;
-                config.save(&crate::utils::get_config_path())?;
+                // Reconcile in the direction of the config: the tracking file
+                // records which profile the symlinks belong to, so point it
+                // back at the configured profile. The symlink checks then
+                // verify the links themselves on the next run, instead of a
+                // cleared config flag hiding a stale tracking file with live
+                // symlinks.
+                if self.config.active_profile.is_empty() {
+                    return Ok(false);
+                }
+                let mut symlink_mgr = SymlinkManager::new(self.config.repo_path.clone())?;
+                if symlink_mgr.tracking.active_profile == self.config.active_profile {
+                    return Ok(true);
+                }
+                symlink_mgr.tracking.active_profile = self.config.active_profile.clone();
+                symlink_mgr.save_tracking()?;
                 Ok(true)
             }
             "Clean up missing symlinks" => {

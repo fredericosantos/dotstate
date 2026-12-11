@@ -38,6 +38,41 @@ fn result_for<'a>(report: &'a DoctorReport, check_name: &str) -> Option<&'a Vali
     report.results.iter().find(|r| r.check_name == check_name)
 }
 
+/// Finding 3: the "Sync activation state" fix must reconcile the tracking
+/// file with the config, not just clear the config flag. Clearing the flag
+/// leaves a stale tracking file with live symlinks that scores healthy on
+/// the next run.
+#[test]
+fn doctor_fix_sync_activation_state_repoints_tracking_to_config() -> Result<()> {
+    let env = TestEnv::new()
+        .with_profile("work")
+        .with_activated_profile("work")
+        .with_synced_file("work", ".zshrc", "stored content")
+        .with_env_override()
+        .build()?;
+
+    // Stale tracking file: symlinks are live, but tracking lost the profile.
+    let mut tracking = env.load_tracking()?;
+    tracking.active_profile = String::new();
+    env.save_tracking(&tracking)?;
+
+    let config = doctor_config(&env, "work", false);
+    let _report = run_doctor(config, true)?;
+
+    // Tracking is reconciled with the config ...
+    let tracking = env.load_tracking()?;
+    assert_eq!(tracking.active_profile, "work");
+
+    // ... the config keeps saying the profile is active (it was the truthful
+    // side), and the symlinks are untouched.
+    let saved = Config::load_or_create(&env.config_path())?;
+    assert!(saved.profile_activated);
+    assert_eq!(saved.active_profile, "work");
+    env.assert_symlink_points_to(".zshrc", &env.profile_file_path("work", ".zshrc"));
+
+    Ok(())
+}
+
 /// Finding 2: `doctor --fix` "Re-activate profile" must honour the
 /// configured backup setting. With backups enabled, the real home file that
 /// gets replaced by a symlink has to be backed up first.
