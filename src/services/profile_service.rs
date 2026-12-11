@@ -36,6 +36,18 @@ pub struct ProfileActivationResult {
     pub packages: Vec<Package>,
 }
 
+/// Outcome of a profile rename.
+#[derive(Debug)]
+pub struct RenameOutcome {
+    /// The sanitized new profile name.
+    pub name: String,
+    /// Set when the renamed profile was active but its symlinks could not be
+    /// updated. The rename itself is already persisted (folder and manifest),
+    /// so this is a warning, not a failure: the caller must still update its
+    /// config to the new name and tell the user to re-activate the profile.
+    pub symlink_error: Option<String>,
+}
+
 /// Service for profile-related operations.
 ///
 /// This service provides a clean interface for profile operations without
@@ -392,14 +404,18 @@ impl ProfileService {
     ///
     /// # Returns
     ///
-    /// The sanitized new name.
+    /// The rename outcome: the sanitized new name, plus a warning if the
+    /// active profile's symlinks could not be updated. A symlink failure does
+    /// not fail the rename: the folder and manifest are already persisted at
+    /// that point, and rolling back would destroy the rename. Callers must
+    /// update their config to the new name even when the warning is set.
     pub fn rename_profile(
         repo_path: &Path,
         old_name: &str,
         new_name: &str,
         is_active: bool,
         backup_enabled: bool,
-    ) -> Result<String> {
+    ) -> Result<RenameOutcome> {
         // Validate new name
         let sanitized_name = sanitize_profile_name(new_name);
         if sanitized_name.is_empty() {
@@ -435,30 +451,38 @@ impl ProfileService {
         manifest.rename_profile(old_name, &sanitized_name)?;
         Self::save_manifest(repo_path, &manifest)?;
 
-        // Update symlinks if profile is active. The folder and manifest are
-        // already renamed at this point, but a failed symlink update must still
-        // be reported: returning Ok would tell the user the rename succeeded
-        // while the tracking file still points at the old folder and every
-        // tracked link of the active profile dangles.
+        // Update symlinks if the profile is active. The folder and manifest are
+        // already renamed and saved at this point, so a failure here cannot be
+        // rolled back without destroying the rename — and returning Err would
+        // leave the caller's config pointing at the old name, which no longer
+        // exists. Report the failure as a warning instead.
+        let mut symlink_error = None;
         if is_active {
-            let mut symlink_mgr =
-                SymlinkManager::new_with_backup(repo_path.to_path_buf(), backup_enabled)?;
-
-            let ops = symlink_mgr
-                .rename_profile(old_name, &sanitized_name)
-                .context("Failed to update symlinks after renaming the profile")?;
-            let success_count = ops
-                .iter()
-                .filter(|op| op.status == OperationStatus::Success)
-                .count();
-            info!("Updated {} symlinks for renamed profile", success_count);
+            let result = SymlinkManager::new_with_backup(repo_path.to_path_buf(), backup_enabled)
+                .and_then(|mut symlink_mgr| symlink_mgr.rename_profile(old_name, &sanitized_name));
+            match result {
+                Ok(ops) => {
+                    let success_count = ops
+                        .iter()
+                        .filter(|op| op.status == OperationStatus::Success)
+                        .count();
+                    info!("Updated {} symlinks for renamed profile", success_count);
+                }
+                Err(e) => {
+                    error!("Failed to update symlinks after rename: {}", e);
+                    symlink_error = Some(format!("{e:#}"));
+                }
+            }
         }
 
         info!(
             "Renamed profile from '{}' to '{}'",
             old_name, sanitized_name
         );
-        Ok(sanitized_name)
+        Ok(RenameOutcome {
+            name: sanitized_name,
+            symlink_error,
+        })
     }
 
     /// Delete a profile.
@@ -997,10 +1021,10 @@ mod tests {
     }
 
     #[test]
-    fn test_rename_active_profile_fails_when_symlink_update_fails() {
+    fn test_rename_active_profile_warns_when_symlink_update_fails() {
         let _lock = crate::services::test_env_lock()
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let env = TestEnv::set();
         let repo = env.repo();
 
@@ -1019,23 +1043,26 @@ mod tests {
             env.home().join("blocked").join("file"),
         ));
 
-        let result = ProfileService::rename_profile(&repo, "work", "renamed", true, false);
+        let outcome =
+            ProfileService::rename_profile(&repo, "work", "renamed", true, false).unwrap();
 
+        // The rename is already persisted, so it must not be reported as a
+        // failure — the caller would keep its config on the old name. The
+        // symlink failure comes back as a warning instead.
         assert!(
-            result.is_err(),
-            "a failed symlink update must not be reported as success"
+            outcome.symlink_error.is_some(),
+            "a failed symlink update must be reported as a warning"
         );
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Failed to update symlinks"));
+        let manifest = ProfileManifest::load_or_backfill(&repo).unwrap();
+        assert!(manifest.has_profile("renamed"));
+        assert!(!manifest.has_profile("work"));
     }
 
     #[test]
     fn test_rename_active_profile_updates_tracked_symlinks() {
         let _lock = crate::services::test_env_lock()
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let env = TestEnv::set();
         let repo = env.repo();
 
@@ -1048,9 +1075,10 @@ mod tests {
         let target = env.home().join(".config").join("file");
         env.write_tracking(&tracked_link(&repo, ".config/file", target.clone()));
 
-        let new_name =
+        let outcome =
             ProfileService::rename_profile(&repo, "work", "renamed", true, false).unwrap();
-        assert_eq!(new_name, "renamed");
+        assert_eq!(outcome.name, "renamed");
+        assert!(outcome.symlink_error.is_none());
 
         // The link points at the renamed folder; tracking and active profile follow.
         assert_eq!(

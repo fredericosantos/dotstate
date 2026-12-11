@@ -337,15 +337,15 @@ impl ManageProfilesScreen {
             is_active,
             config.backup_enabled,
         ) {
-            Ok(sanitized_name) => {
-                info!(
-                    "Profile renamed from '{}' to '{}'",
-                    old_name, sanitized_name
-                );
+            Ok(outcome) => {
+                info!("Profile renamed from '{}' to '{}'", old_name, outcome.name);
 
-                // Update config if this was the active profile
+                // Update config if this was the active profile. The rename is
+                // already persisted even when the symlink warning below is set:
+                // the config must follow the new name, or every later operation
+                // fails with "not found".
                 if is_active {
-                    config.active_profile = sanitized_name.clone();
+                    config.active_profile = outcome.name.clone();
                     if let Err(e) = config.save(config_path) {
                         error!("Failed to save config after profile rename: {}", e);
                         return Ok(ActionResult::ShowDialog {
@@ -361,10 +361,21 @@ impl ManageProfilesScreen {
                     warn!("Failed to refresh profiles after rename: {}", e);
                 }
 
-                Ok(ActionResult::ShowToast {
-                    message: format!("Profile renamed to '{sanitized_name}'"),
-                    variant: crate::widgets::ToastVariant::Success,
-                })
+                match outcome.symlink_error {
+                    Some(e) => Ok(ActionResult::ShowDialog {
+                        title: "Warning".to_string(),
+                        content: format!(
+                            "Profile renamed to '{}', but its symlinks could not be \
+                             updated: {e}. Run 'dotstate activate' to recreate them.",
+                            outcome.name
+                        ),
+                        variant: DialogVariant::Warning,
+                    }),
+                    None => Ok(ActionResult::ShowToast {
+                        message: format!("Profile renamed to '{}'", outcome.name),
+                        variant: crate::widgets::ToastVariant::Success,
+                    }),
+                }
             }
             Err(e) => {
                 error!(
