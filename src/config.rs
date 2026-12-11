@@ -72,7 +72,7 @@ pub struct Config {
     #[serde(default = "default_backup_enabled")]
     pub backup_enabled: bool,
     /// Whether the active profile is currently activated (symlinks created)
-    #[serde(default)]
+    #[serde(default = "default_profile_activated")]
     pub profile_activated: bool,
     /// Custom file paths that the user has added (persists even if removed from sync)
     #[serde(default)]
@@ -134,6 +134,13 @@ fn default_backup_enabled() -> bool {
     true
 }
 
+/// Symlinks only exist after an explicit activation, so a config that says
+/// nothing about activation is not activated. Keep this in sync with the
+/// `Default` impl below.
+fn default_profile_activated() -> bool {
+    false
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -142,7 +149,7 @@ impl Default for Config {
             github: None,
             active_profile: String::new(),
             backup_enabled: true,
-            profile_activated: true,
+            profile_activated: default_profile_activated(),
             repo_path: dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".config")
@@ -626,5 +633,46 @@ custom_files = []
     fn test_new_config_has_current_version() {
         let config = Config::default();
         assert_eq!(config.version, 1);
+    }
+
+    #[test]
+    fn test_profile_activated_defaults_all_agree() {
+        // Symlinks only exist after activation, so every default for this field
+        // must be `false`: the serde default, `Default`, and what a brand-new
+        // config file persists.
+        assert!(
+            !Config::default().profile_activated,
+            "Default impl must not claim activation"
+        );
+
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path().join("repo");
+
+        // A config file that omits the field loads unactivated...
+        let config_path = temp_dir.path().join("config.toml");
+        let partial = format!(
+            r#"
+active_profile = ""
+repo_path = "{}"
+"#,
+            repo_path.display()
+        );
+        std::fs::write(&config_path, &partial).unwrap();
+        let loaded = Config::load_or_create(&config_path).unwrap();
+        assert!(
+            !loaded.profile_activated,
+            "missing field must load as false"
+        );
+
+        // ...and so does the value persisted for a fresh config.
+        let fresh_path = temp_dir.path().join("fresh.toml");
+        let mut fresh = Config::default();
+        fresh.repo_path = repo_path;
+        fresh.save(&fresh_path).unwrap();
+        let reloaded = Config::load_or_create(&fresh_path).unwrap();
+        assert!(
+            !reloaded.profile_activated,
+            "a fresh config file must not claim activation"
+        );
     }
 }
