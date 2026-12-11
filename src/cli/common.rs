@@ -2,8 +2,8 @@
 //!
 //! This module provides:
 //! - `CliContext`: Shared context for loading config/manifest
-//! - Output helpers: `print_success`, `print_error`, `print_warning`, `print_info`
-//! - Prompt helpers: `prompt_string`, `prompt_string_optional`, `prompt_select`, `prompt_confirm`
+//! - Output helpers: `print_success`, `print_error`, `print_warning`
+//! - Prompt helpers: `prompt_string`, `prompt_string_optional`, `prompt_confirm`
 
 use crate::config::Config;
 use crate::services::PackageService;
@@ -95,28 +95,6 @@ impl CliContext {
             .iter()
             .any(|p| p.name == profile_name)
     }
-
-    /// Get a reference to a profile by name.
-    ///
-    /// # Arguments
-    /// * `profile_name` - Profile name to find
-    ///
-    /// # Returns
-    /// Reference to the profile info if found
-    #[must_use]
-    pub fn get_profile(&self, profile_name: &str) -> Option<&crate::utils::ProfileInfo> {
-        self.manifest
-            .profiles
-            .iter()
-            .find(|p| p.name == profile_name)
-    }
-
-    /// Save the manifest to disk.
-    pub fn save_manifest(&self) -> Result<()> {
-        self.manifest
-            .save(&self.config.repo_path)
-            .context("Failed to save profile manifest")
-    }
 }
 
 // =============================================================================
@@ -145,14 +123,6 @@ pub fn print_error(msg: &str) {
 /// * `msg` - The message to print
 pub fn print_warning(msg: &str) {
     println!("\u{26A0}\u{FE0F} {msg}");
-}
-
-/// Print an info message with an info sign prefix.
-///
-/// # Arguments
-/// * `msg` - The message to print
-pub fn print_info(msg: &str) {
-    println!("\u{2139}\u{FE0F} {msg}");
 }
 
 // =============================================================================
@@ -209,48 +179,6 @@ pub fn prompt_string_optional(label: &str) -> Result<Option<String>> {
         Ok(None)
     } else {
         Ok(Some(trimmed.to_string()))
-    }
-}
-
-/// Prompt the user to select from a numbered list of options.
-///
-/// # Arguments
-/// * `label` - The prompt label to display
-/// * `options` - List of options to display (shown as 1-indexed)
-///
-/// # Returns
-/// The 0-indexed position of the selected option
-///
-/// # Panics
-/// Exits with error if options is empty or user enters invalid input
-pub fn prompt_select(label: &str, options: &[&str]) -> Result<usize> {
-    if options.is_empty() {
-        print_error("No options available for selection");
-        std::process::exit(1);
-    }
-
-    println!("{label}:");
-    for (i, option) in options.iter().enumerate() {
-        println!("  {}. {}", i + 1, option);
-    }
-    print!("Enter choice [1-{}]: ", options.len());
-    io::stdout().flush().context("Failed to flush stdout")?;
-
-    let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .context("Failed to read input")?;
-
-    let trimmed = input.trim();
-    match trimmed.parse::<usize>() {
-        Ok(n) if n >= 1 && n <= options.len() => Ok(n - 1),
-        _ => {
-            print_error(&format!(
-                "Invalid choice. Please enter a number between 1 and {}",
-                options.len()
-            ));
-            std::process::exit(1);
-        }
     }
 }
 
@@ -428,6 +356,5 @@ mod tests {
         let _ = format!("\u{2713} {}", "test"); // checkmark
         let _ = format!("\u{2717} {}", "test"); // X mark
         let _ = format!("\u{26A0}\u{FE0F} {}", "test"); // warning sign
-        let _ = format!("\u{2139}\u{FE0F} {}", "test"); // info sign
     }
 }

@@ -10,6 +10,12 @@ try {
     const m = content.match(/^version\s*=\s*"([^"]+)"/m);
     if (m) version = m[1];
 } catch {}
+
+// Version that the "current" block below describes. Update both together.
+const NOTES_VERSION = '0.4.5';
+if (version !== NOTES_VERSION) {
+    throw new Error(`changelog.astro: Cargo.toml is v${version}, but the "current" block describes v${NOTES_VERSION}. Update the block from CHANGELOG.md.`);
+}
 ---
 
 <DocsLayout
@@ -27,23 +33,16 @@ try {
     <div class="release reveal">
         <div class="ver">
             <div class="tag current">v{version}</div>
-            <div class="date">2026-09-22</div>
+            <div class="date">2026-10-18</div>
             <div class="badge">current</div>
         </div>
         <div>
-            <h3>Agent skill and sync fixes</h3>
-            <p>DotState can now teach AI coding agents how to use it, and fixes several sync failures that could leave the storage repo in a confusing state.</p>
-            <h4>Added</h4>
-            <ul>
-                <li><code>dotstate --skill</code> prints a built-in agent skill; <code>--skill --install</code> installs it to <code>~/.claude/skills/dotstate/</code></li>
-                <li><code>add</code> and <code>remove</code> accept <code>-y, --yes</code> to skip the confirmation prompt</li>
-            </ul>
+            <h3>Packages see inheritance</h3>
+            <p>Package commands now work on the full picture: a profile's resolved package list, including everything inherited from its ancestors.</p>
             <h4>Fixed</h4>
             <ul>
-                <li><code>doctor</code> reports tracked symlinks whose storage file is missing</li>
-                <li>Sync no longer fails with "conflicts prevent checkout" when the local branch is ahead of the remote</li>
-                <li>A failed sync no longer leaves the storage repo on a detached HEAD</li>
-                <li>Sync no longer creates empty "Update dotfiles" commits</li>
+                <li><code>packages list</code>, <code>check</code> and <code>install</code> use the profile's resolved packages, inherited ones included. They only read the profile's own list before, so a profile that inherits everything reported "No packages configured" and its inherited packages could not be installed</li>
+                <li><code>add</code> and <code>remove</code> still edit only the profile's own list, and common packages are still handled with <code>--common</code></li>
             </ul>
         </div>
     </div>
@@ -123,7 +122,6 @@ try {
             <h4>Changed</h4>
             <ul>
                 <li>Configuration moved to <code>~/.config/dotstate/config.toml</code></li>
-                <li>Repository storage moved to <code>~/.local/share/dotstate</code></li>
             </ul>
         </div>
     </div>
