@@ -8,6 +8,10 @@ use tracing::{debug, error, info, warn};
 
 /// Current version of the symlinks.json file format.
 /// Increment this when making breaking changes to the schema.
+///
+/// A build refuses to load a tracking file whose version is newer than this
+/// value, because serde would silently drop any fields it does not know
+/// about on the next save (same policy as the profile manifest).
 const CURRENT_VERSION: u32 = 1;
 
 /// Represents a symlink operation (create or remove)
@@ -172,7 +176,22 @@ impl SymlinkManager {
         let mut tracking: SymlinkTracking = if tracking_file.exists() {
             let data =
                 fs::read_to_string(&tracking_file).context("Failed to read tracking file")?;
-            serde_json::from_str(&data).context("Failed to parse tracking file")?
+            let tracking: SymlinkTracking =
+                serde_json::from_str(&data).context("Failed to parse tracking file")?;
+
+            // Refuse files written by a newer DotState, like the profile
+            // manifest does: serde would silently drop any fields it does
+            // not know about on the next save.
+            if tracking.version > CURRENT_VERSION {
+                anyhow::bail!(
+                    "Tracking file {tracking_file:?} has version {}, but this build of \
+                     DotState only supports up to version {CURRENT_VERSION}. It was written \
+                     by a newer DotState; saving would silently drop data. Upgrade DotState \
+                     to continue.",
+                    tracking.version
+                );
+            }
+            tracking
         } else {
             SymlinkTracking::default()
         };
@@ -1852,6 +1871,36 @@ mod tests {
         // The migration rewrote the file with the version field.
         let on_disk = fs::read_to_string(config_dir.join("symlinks.json")).unwrap();
         assert!(on_disk.contains("\"version\""), "{on_disk}");
+    }
+
+    #[test]
+    fn test_tracking_from_a_newer_version_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_path = temp_dir.path().join("dotstate");
+        let config_dir = temp_dir.path().join("config");
+        fs::create_dir_all(&repo_path).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        // A file written by a newer DotState may carry fields this build does
+        // not know about. Loading it is harmless, but the next save would
+        // silently drop them — the manifest refuses exactly this; tracking
+        // must do the same (see profile_manifest.rs ensure_supported_version).
+        fs::write(
+            config_dir.join("symlinks.json"),
+            r#"{"version": 99, "active_profile": "work", "symlinks": []}"#,
+        )
+        .unwrap();
+
+        let err = match SymlinkManager::new_with_config_dir(repo_path, false, config_dir.clone()) {
+            Ok(_) => panic!("a newer-version tracking file must be refused"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("version 99") && msg.contains("newer"), "{msg}");
+
+        // The file is untouched: refusing means refusing, not rewriting.
+        let on_disk = fs::read_to_string(config_dir.join("symlinks.json")).unwrap();
+        assert!(on_disk.contains("99"), "{on_disk}");
     }
 
     #[test]
