@@ -319,7 +319,7 @@ mod tests {
     fn new_refuses_a_cache_written_by_a_newer_version() {
         let _lock = crate::services::test_env_lock()
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let guard = ConfigDirGuard::set();
         let newer = CURRENT_VERSION + 1;
         std::fs::write(
@@ -344,7 +344,7 @@ mod tests {
     fn default_fallback_writes_elsewhere_and_leaves_a_newer_cache_alone() {
         let _lock = crate::services::test_env_lock()
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let guard = ConfigDirGuard::set();
         let newer = CURRENT_VERSION + 1;
         std::fs::write(

@@ -46,7 +46,7 @@ pub use profile_service::ProfileService;
 pub use storage_setup_service::{StepHandle, StepResult, StorageSetupService};
 pub use sync_service::{AddFileResult, HomeChange, RemoveFileResult, SiblingCopy, SyncService};
 
-/// Serializes unit tests that redirect DotState's path resolution through the
+/// Serializes unit tests that redirect `DotState`'s path resolution through the
 /// `DOTSTATE_TEST_*` environment variables. Every test module that sets these
 /// variables must hold this lock while it does, or two tests overwrite each
 /// other's config/home directories.

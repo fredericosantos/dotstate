@@ -1512,7 +1512,10 @@ mod tests {
             PackageService::descendants(&manifest, "base"),
             ["work", "laptop"]
         );
-        assert!(PackageService::descendants(&manifest, "laptop").is_empty());
+        assert!(
+            PackageService::descendants(&manifest, "laptop").is_empty(),
+            "laptop has no descendants"
+        );
         // A hand-edited cycle must terminate.
         manifest
             .profiles
@@ -1550,7 +1553,11 @@ mod tests {
         // work inherits only base's git.
         assert_eq!(names("work"), vec!["git".to_string()]);
         // other has no ancestors.
-        assert!(names("other").is_empty());
+        assert!(
+            names("other").is_empty(),
+            "other has no ancestors, got {:?}",
+            names("other")
+        );
         // A profile not in the manifest has no ancestors: empty, not an error.
         assert!(PackageService::get_inherited_packages(repo, "ghost")
             .unwrap()
