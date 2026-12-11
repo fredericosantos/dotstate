@@ -53,7 +53,7 @@ Choosing a repository mode, creating the storage repo, and creating profiles hap
 dotstate profile current        # active profile name
 dotstate profile list           # all profiles, active one marked
 dotstate list                   # tracked files for the active profile, inherited and common
-dotstate list --verbose         # adds symlink and storage paths with their status
+dotstate list --verbose         # adds the status of the symlink and storage paths
 dotstate repository             # storage repo location
 dotstate config                 # config file location
 dotstate logs                   # log file location
