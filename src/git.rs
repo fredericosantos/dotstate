@@ -193,7 +193,7 @@ impl GitManager {
                 .with_context(|| format!("Failed to open repository: {repo_path:?}"))?
         } else {
             // Initialize as a normal (non-bare) repository so it has a working directory
-            let mut repo = Repository::init(repo_path)
+            let repo = Repository::init(repo_path)
                 .with_context(|| format!("Failed to initialize repository: {repo_path:?}"))?;
 
             // Create .gitignore with common patterns for frequently changing files
@@ -201,9 +201,6 @@ impl GitManager {
 
             // Ensure default branch is "main" (git2 might use system default which could be "master")
             Self::ensure_main_branch(&repo)?;
-
-            // Configure the repository for better defaults
-            Self::configure_repo(&mut repo)?;
 
             repo
         };
@@ -301,19 +298,6 @@ impl GitManager {
             // No HEAD yet - this is fine, the first commit will create the branch
             // We can't set HEAD to a non-existent branch, so we'll handle it in commit_all
         }
-        Ok(())
-    }
-
-    /// Configure repository with proper defaults
-    fn configure_repo(repo: &mut Repository) -> Result<()> {
-        // Set up default branch name to "main" in git config
-        let mut config = repo.config().context("Failed to get repository config")?;
-
-        // Set init.defaultBranch to "main" so future operations use main
-        config
-            .set_str("init.defaultBranch", "main")
-            .context("Failed to set init.defaultBranch")?;
-
         Ok(())
     }
 
@@ -2328,6 +2312,21 @@ mod tests {
         // Should ignore manifest and only mention test.txt
         assert!(msg.contains("Add") || msg.contains("Update"));
         assert!(!msg.contains("profile configuration"));
+    }
+
+    /// `init.defaultBranch` is only consulted by `git init` when creating a
+    /// repository; no operation on an existing repo reads it. Writing it
+    /// after initialisation is a no-op and must not linger in the config.
+    #[test]
+    fn test_open_or_init_does_not_write_default_branch_key() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = GitManager::open_or_init(tmp.path()).unwrap();
+        let config = mgr.repo().config().unwrap();
+        let value: Result<String, _> = config.get_string("init.defaultBranch");
+        assert!(
+            value.is_err(),
+            "init.defaultBranch must not be written to a freshly initialised repo"
+        );
     }
 
     /// `~/x` must validate `<home>/x`, never `/x`: joining an absolute
