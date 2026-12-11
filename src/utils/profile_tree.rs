@@ -47,6 +47,11 @@ pub struct TreeRow {
     pub index: usize,
     /// 0 for a root profile (no parent), 1 for its children, and so on.
     pub depth: usize,
+    /// Whether this profile's inheritance chain cannot be resolved: it hits a
+    /// profile missing from the manifest, or a cycle. `ProfileManifest::inheritance_chain`
+    /// rejects such chains, so list/activate/switch fail for the profile until
+    /// its `inherits` entry is fixed. Screens should flag these rows.
+    pub broken_inheritance: bool,
     /// For every ancestor below the root: whether it was the last of its siblings.
     guides: Vec<bool>,
     /// Whether this row is the last of its siblings.
@@ -80,13 +85,20 @@ impl TreeRow {
 /// Lay profiles out as a tree, depth first, siblings sorted by name.
 ///
 /// A profile whose parent is missing is treated as a root, and profiles caught in an inheritance
-/// cycle are appended as roots so every profile appears exactly once.
+/// cycle are appended as roots so every profile appears exactly once. Rows whose inheritance chain
+/// cannot be resolved (missing parent, cycle) carry `broken_inheritance = true`, because manifest
+/// resolution rejects them even though the tree draws them as ordinary roots.
 #[must_use]
 pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
     let by_name: HashMap<&str, usize> = profiles
         .iter()
         .enumerate()
         .map(|(i, p)| (p.name.as_str(), i))
+        .collect();
+
+    let broken: Vec<bool> = profiles
+        .iter()
+        .map(|p| !chain_resolves(profiles, &p.name))
         .collect();
 
     let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -113,6 +125,7 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
         is_last: bool,
         depth: usize,
         children: &HashMap<usize, Vec<usize>>,
+        broken: &[bool],
         seen: &mut HashSet<usize>,
         rows: &mut Vec<TreeRow>,
     ) {
@@ -122,6 +135,7 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
         rows.push(TreeRow {
             index: node,
             depth,
+            broken_inheritance: broken[node],
             guides: guides.to_vec(),
             is_last,
         });
@@ -140,6 +154,7 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
                 n + 1 == kids.len(),
                 depth + 1,
                 children,
+                broken,
                 seen,
                 rows,
             );
@@ -153,15 +168,41 @@ pub fn profile_tree(profiles: &[ProfileInfo]) -> Vec<TreeRow> {
             n + 1 == roots.len(),
             0,
             &children,
+            &broken,
             &mut seen,
             &mut rows,
         );
     }
     // Profiles that only appear in an inheritance cycle are never reached from a root.
     for i in 0..profiles.len() {
-        walk(i, &[], true, 0, &children, &mut seen, &mut rows);
+        walk(i, &[], true, 0, &children, &broken, &mut seen, &mut rows);
     }
     rows
+}
+
+/// Mirrors the success condition of `ProfileManifest::inheritance_chain` over a plain slice:
+/// `true` when walking parents from `name` reaches a profile with no parent without revisiting a
+/// name (cycle) or hitting a profile missing from the slice. Chain depth is not checked here —
+/// the flag is a display signal, and over-long chains are pathological.
+fn chain_resolves(profiles: &[ProfileInfo], name: &str) -> bool {
+    let by_name: HashMap<&str, &ProfileInfo> = profiles
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut current = name;
+    loop {
+        if !seen.insert(current) {
+            return false; // cycle
+        }
+        match by_name.get(current) {
+            None => return false, // missing profile
+            Some(p) => match &p.inherits {
+                Some(parent) => current = parent,
+                None => return true,
+            },
+        }
+    }
 }
 
 /// Ancestors of `profile`, root first, `profile` itself excluded. Stops at a missing parent or a
@@ -337,6 +378,30 @@ mod tests {
         let mut got = names(&profiles, &rows);
         got.sort();
         assert_eq!(got, vec!["orphan", "self", "x", "y"]);
+    }
+
+    #[test]
+    fn tree_flags_rows_whose_inheritance_would_not_resolve() {
+        // `ProfileManifest::inheritance_chain` rejects missing parents and
+        // cycles, so list/activate/switch fail for those profiles. The tree
+        // must flag them instead of drawing them as ordinary roots.
+        let profiles = vec![
+            profile("macos", None),
+            profile("ok-child", Some("macos")),
+            profile("grandchild", Some("ok-child")),
+            profile("orphan", Some("does-not-exist")),
+            profile("x", Some("y")),
+            profile("y", Some("x")),
+            profile("self", Some("self")),
+        ];
+        let rows = profile_tree(&profiles);
+        let mut flagged: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.broken_inheritance)
+            .map(|r| profiles[r.index].name.as_str())
+            .collect();
+        flagged.sort();
+        assert_eq!(flagged, vec!["orphan", "self", "x", "y"]);
     }
 
     #[test]
