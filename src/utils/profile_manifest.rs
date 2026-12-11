@@ -102,9 +102,6 @@ pub struct CommonSection {
     pub packages: Vec<Package>,
 }
 
-/// Reserved profile names that cannot be used
-pub const RESERVED_PROFILE_NAMES: &[&str] = &["common"];
-
 /// Minimal view of the manifest used to read only the schema version.
 #[derive(Deserialize)]
 struct VersionProbe {
@@ -469,12 +466,6 @@ impl ProfileManifest {
     #[must_use]
     pub fn has_profile(&self, name: &str) -> bool {
         self.profiles.iter().any(|p| p.name == name)
-    }
-
-    /// Check if a name is reserved and cannot be used as a profile name
-    #[must_use]
-    pub fn is_reserved_name(name: &str) -> bool {
-        RESERVED_PROFILE_NAMES.contains(&name.to_lowercase().as_str())
     }
 
     /// Add a file to the common section
@@ -941,15 +932,6 @@ mod tests {
         // Remove
         loaded.remove_profile("Work");
         assert!(!loaded.has_profile("Work"));
-    }
-
-    #[test]
-    fn test_reserved_names() {
-        assert!(ProfileManifest::is_reserved_name("common"));
-        assert!(ProfileManifest::is_reserved_name("Common"));
-        assert!(ProfileManifest::is_reserved_name("COMMON"));
-        assert!(!ProfileManifest::is_reserved_name("work"));
-        assert!(!ProfileManifest::is_reserved_name("personal"));
     }
 
     #[test]
