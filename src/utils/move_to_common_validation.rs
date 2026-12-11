@@ -39,7 +39,13 @@ pub struct MoveToCommonValidation {
     pub conflicts: Vec<MoveToCommonConflict>,
     /// Whether all conflicts are auto-resolvable (same content)
     pub all_auto_resolvable: bool,
-    /// Profiles that would need cleanup if user proceeds (same content only)
+    /// Profiles that would need cleanup if the user proceeds.
+    ///
+    /// Validation fills this with same-content (auto-resolvable) profiles
+    /// only. Consumers extend it: on Confirm/force the TUI also appends the
+    /// `DifferentContentInProfile` profiles, because the deletion of those
+    /// copies is the intended (user-warned) outcome. Do not read this field
+    /// at face value as "same content only".
     pub profiles_to_cleanup: Vec<String>,
 }
 
